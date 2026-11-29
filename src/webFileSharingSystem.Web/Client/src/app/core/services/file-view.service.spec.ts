@@ -803,7 +803,7 @@ describe('FileViewService', () => {
     });
   });
 
-  it('reports reload errors and clears loading after the failed reload', async () => {
+  it('reports reload errors and recovers on a subsequent reload', async () => {
     setup('/disc/home/folder/42');
     TestBed.tick();
 
@@ -841,6 +841,22 @@ describe('FileViewService', () => {
     expect(service.fileResource.isLoading()).toBe(false);
     expect(() => service.userFiles()).toThrow();
     expect(() => service.pagainationData()).toThrow();
+
+    service.reloadCurrentList();
+    TestBed.tick();
+    const retryRequest = httpTesting.expectOne((req) =>
+      req.url.startsWith(`${fileUrl}/GetAll?`),
+    );
+    expect(service.fileResource.isLoading()).toBe(true);
+
+    retryRequest.flush(createResponse([createAppFile(2, 'recovered.txt')]));
+    await stabilize();
+
+    expect(service.fileResource.status()).toBe('resolved');
+    expect(service.fileResource.isLoading()).toBe(false);
+    expect(service.userFiles().map((file) => file.fileName)).toEqual([
+      'recovered.txt',
+    ]);
   });
 
   it('reloads and resolves the active user resource again', async () => {
@@ -863,6 +879,151 @@ describe('FileViewService', () => {
     expect(service.fileResource.status()).toBe('resolved');
     expect(service.userFiles().map((file) => file.fileName)).toEqual([
       'after.txt',
+    ]);
+  });
+
+  it('reloads the active shared resource while preserving view state and sorting refreshed data', async () => {
+    setup('/disc/shared-with-me/folder/17?search=archive');
+    service.currentPage.set(3);
+    service.itemsPerPage.set(10);
+    TestBed.tick();
+
+    const initialRequest = httpTesting.expectOne((req) =>
+      req.url.startsWith(`${fileUrl}/GetSharedWithMe?`),
+    );
+    const initialBreadcrumbs = httpTesting.expectOne(
+      `${fileUrl}/GetFilePath/17`,
+    );
+    initialRequest.flush(
+      createResponse([
+        createSharedFile(1, 'old-large.txt', { size: 30 }),
+        createSharedFile(2, 'old-small.txt', { size: 10 }),
+      ]),
+    );
+    initialBreadcrumbs.flush([]);
+    await stabilize();
+
+    service.toggleSort('size');
+    expect(service.sharedFiles().map((file) => file.fileName)).toEqual([
+      'old-small.txt',
+      'old-large.txt',
+    ]);
+
+    service.reloadCurrentList();
+    TestBed.tick();
+    const reloadRequest = httpTesting.expectOne((req) =>
+      req.url.startsWith(`${fileUrl}/GetSharedWithMe?`),
+    );
+    const query = new URL(
+      reloadRequest.request.urlWithParams,
+      'http://localhost',
+    ).searchParams;
+
+    expect(query.get('PageNumber')).toBe('3');
+    expect(query.get('PageSize')).toBe('10');
+    expect(query.get('ParentId')).toBe('17');
+    expect(query.get('SearchedPhrase')).toBe('archive');
+    expect(service.mode()).toBe('GetSharedWithMe');
+    expect(service.parentId()).toBe(17);
+    expect(service.searchedPhrase()).toBe('archive');
+    expect(service.currentPage()).toBe(3);
+    expect(service.itemsPerPage()).toBe(10);
+    expect(service.sortOption()).toEqual({ column: 'size', direction: 'asc' });
+    expect(service.sharedFilesResource.isLoading()).toBe(true);
+    httpTesting.expectNone(`${fileUrl}/GetFilePath/17`);
+
+    reloadRequest.flush(
+      createResponse([
+        createSharedFile(3, 'new-large.txt', { size: 30 }),
+        createSharedFile(4, 'new-small.txt', { size: 10 }),
+      ]),
+    );
+    await stabilize();
+
+    expect(service.sharedFilesResource.status()).toBe('resolved');
+    expect(service.sharedFiles().map((file) => file.fileName)).toEqual([
+      'new-small.txt',
+      'new-large.txt',
+    ]);
+    expect(
+      service.sharedFilesResource.value()?.items.map((file) => file.fileName),
+    ).toEqual(['new-large.txt', 'new-small.txt']);
+  });
+
+  it('cancels a pending user request when navigation changes its parameters', async () => {
+    setup('/disc/home?search=old');
+    TestBed.tick();
+
+    const supersededRequest = httpTesting.expectOne((req) =>
+      req.url.startsWith(`${fileUrl}/GetAll?`),
+    );
+    expect(service.fileResource.isLoading()).toBe(true);
+
+    navigateTo('/disc/home/folder/17?search=latest');
+    expect(supersededRequest.cancelled).toBe(true);
+
+    const activeRequest = httpTesting.expectOne((req) =>
+      req.url.startsWith(`${fileUrl}/GetAll?`),
+    );
+    const breadcrumbRequest = httpTesting.expectOne(
+      `${fileUrl}/GetFilePath/17`,
+    );
+    const query = new URL(
+      activeRequest.request.urlWithParams,
+      'http://localhost',
+    ).searchParams;
+    expect(query.get('ParentId')).toBe('17');
+    expect(query.get('SearchedPhrase')).toBe('latest');
+    expect(service.fileResource.isLoading()).toBe(true);
+
+    breadcrumbRequest.flush([]);
+    activeRequest.flush(createResponse([createAppFile(1, 'latest.txt')]));
+    await stabilize();
+
+    expect(service.fileResource.status()).toBe('resolved');
+    expect(service.fileResource.isLoading()).toBe(false);
+    expect(service.fileResource.error()).toBeUndefined();
+    expect(service.userFiles().map((file) => file.fileName)).toEqual([
+      'latest.txt',
+    ]);
+  });
+
+  it('cancels superseded page and page-size requests and resolves the latest page', async () => {
+    setup('/disc/home');
+    TestBed.tick();
+
+    const initialRequest = httpTesting.expectOne((req) =>
+      req.url.startsWith(`${fileUrl}/GetAll?`),
+    );
+    service.currentPage.set(2);
+    TestBed.tick();
+    const pageRequest = httpTesting.expectOne((req) =>
+      req.url.startsWith(`${fileUrl}/GetAll?`),
+    );
+    expect(initialRequest.cancelled).toBe(true);
+
+    service.itemsPerPage.set(20);
+    TestBed.tick();
+    const activeRequest = httpTesting.expectOne((req) =>
+      req.url.startsWith(`${fileUrl}/GetAll?`),
+    );
+    expect(pageRequest.cancelled).toBe(true);
+
+    const query = new URL(
+      activeRequest.request.urlWithParams,
+      'http://localhost',
+    ).searchParams;
+    expect(query.get('PageNumber')).toBe('2');
+    expect(query.get('PageSize')).toBe('20');
+    expect(service.fileResource.isLoading()).toBe(true);
+
+    activeRequest.flush(createResponse([createAppFile(2, 'page-two.txt')]));
+    await stabilize();
+
+    expect(service.fileResource.status()).toBe('resolved');
+    expect(service.fileResource.error()).toBeUndefined();
+    expect(service.userFiles().map((file) => file.fileName)).toEqual([
+      'page-two.txt',
     ]);
   });
 
