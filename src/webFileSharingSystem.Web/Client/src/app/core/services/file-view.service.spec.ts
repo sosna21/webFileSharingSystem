@@ -14,11 +14,16 @@ import {
 import { Subject, of } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { AppFile } from '../models/app-file.model';
-import { BaseFile, FileStatus } from '../models/base-file.model';
+import {
+  BaseFile,
+  FileStatus,
+  ProgressStatus,
+} from '../models/base-file.model';
 import { Breadcrumb } from '../models/breadcrumb.model';
 import { FileResponse } from '../models/file-response.model';
 import { ShareAccessMode } from '../models/share-access-mode.model';
 import { SharedFile } from '../models/shared-file.model';
+import { UploadStatus } from '../models/upload-progress-info.model';
 import { User } from '../models/user.model';
 import { AuthenticationService } from './authentication.service';
 import { FileApiService } from './api/file-api.service';
@@ -91,6 +96,20 @@ function createResponse<T extends BaseFile>(
   };
 }
 
+function createUser(id: number): User {
+  return {
+    id,
+    userName: 'Test user',
+    emailAddress: 'test@example.com',
+    token: 'test-token',
+    roles: [],
+    photoUrl: null,
+    photoMimeType: null,
+    photoSize: null,
+    photoUpdatedAt: null,
+  };
+}
+
 describe('FileViewService', () => {
   let service: FileViewService;
   let httpTesting: HttpTestingController;
@@ -99,7 +118,7 @@ describe('FileViewService', () => {
   let routerNavigate: ReturnType<typeof vi.fn<Router['navigate']>>;
   let navigationId: number;
 
-  function setup(initialUrl: string) {
+  function setup(initialUrl: string, currentUserId: number | null = null) {
     routerUrl = initialUrl;
     routerEvents = new Subject<RouterEvent>();
     routerNavigate = vi.fn<Router['navigate']>();
@@ -112,7 +131,9 @@ describe('FileViewService', () => {
       events: routerEvents,
       navigate: routerNavigate,
     } satisfies Pick<Router, 'url' | 'events' | 'navigate'>;
-    const currentUser = signal<User | null>(null).asReadonly();
+    const currentUser = signal<User | null>(
+      currentUserId === null ? null : createUser(currentUserId),
+    ).asReadonly();
 
     TestBed.configureTestingModule({
       providers: [
@@ -178,6 +199,17 @@ describe('FileViewService', () => {
     TestBed.tick();
     httpTesting
       .expectOne((req) => req.url.startsWith(`${fileUrl}/GetAll?`))
+      .flush(createResponse(files, response));
+    await stabilize();
+  }
+
+  async function loadSharedFiles(
+    files: SharedFile[],
+    response: Partial<FileResponse<SharedFile>> = {},
+  ) {
+    TestBed.tick();
+    httpTesting
+      .expectOne((req) => req.url.startsWith(`${fileUrl}/GetSharedWithMe?`))
       .flush(createResponse(files, response));
     await stabilize();
   }
@@ -832,5 +864,196 @@ describe('FileViewService', () => {
     expect(service.userFiles().map((file) => file.fileName)).toEqual([
       'after.txt',
     ]);
+  });
+
+  it('adds user files once, updates matching entries, and removes only selected IDs', async () => {
+    setup('/disc/home');
+    await loadUserFiles([]);
+    expect(service.userFiles()).toEqual([]);
+
+    service.addUserFileIfNotExists(
+      createAppFile(1, 'zeta-folder', { isDirectory: true }),
+    );
+    expect(service.userFiles().map((file) => file.id)).toEqual([1]);
+    expect(service.userFiles()[0].isDirectory).toBe(true);
+
+    service.addUserFileIfNotExists(createAppFile(1, 'duplicate.txt'));
+    expect(service.userFiles().find((file) => file.id === 1)).toMatchObject({
+      fileName: 'zeta-folder',
+      isDirectory: true,
+    });
+    service.addUserFileIfNotExists(createAppFile(2, 'alpha.txt'));
+    service.addUserFileIfNotExists(createAppFile(3, 'beta.txt'));
+    expect(service.userFiles().map((file) => file.id)).toEqual([2, 3, 1]);
+
+    service.updateUserFile(1, { fileName: 'gamma.txt', isFavourite: true });
+    service.updateUserFile(99, { fileName: 'missing.txt' });
+    expect(service.userFiles().map((file) => file.fileName)).toEqual([
+      'alpha.txt',
+      'beta.txt',
+      'gamma.txt',
+    ]);
+    expect(service.userFiles().find((file) => file.id === 1)?.isFavourite).toBe(
+      true,
+    );
+
+    service.removeUserFiles(new Set([2, 99]));
+    expect(service.userFiles().map((file) => file.id)).toEqual([3, 1]);
+    expect(service.userFiles().find((file) => file.id === 3)?.fileName).toBe(
+      'beta.txt',
+    );
+  });
+
+  it('adds shared files once, updates matching entries, and removes only selected IDs', async () => {
+    setup('/disc/shared-with-me');
+    await loadSharedFiles([]);
+    expect(service.sharedFiles()).toEqual([]);
+
+    service.addSharedFileIfNotExists(createSharedFile(10, 'zeta.txt'));
+    service.addSharedFileIfNotExists(createSharedFile(10, 'duplicate.txt'));
+    expect(service.sharedFiles().find((file) => file.id === 10)?.fileName).toBe(
+      'zeta.txt',
+    );
+    service.addSharedFileIfNotExists(createSharedFile(11, 'alpha.txt'));
+    service.addSharedFileIfNotExists(createSharedFile(12, 'beta.txt'));
+    expect(service.sharedFiles().map((file) => file.id)).toEqual([11, 12, 10]);
+
+    service.updateSharedFile(10, {
+      fileName: 'gamma.txt',
+      accessMode: ShareAccessMode.ReadWrite,
+    });
+    service.updateSharedFile(99, { fileName: 'missing.txt' });
+    expect(service.sharedFiles().map((file) => file.fileName)).toEqual([
+      'alpha.txt',
+      'beta.txt',
+      'gamma.txt',
+    ]);
+    expect(
+      service.sharedFiles().find((file) => file.id === 10)?.accessMode,
+    ).toBe(ShareAccessMode.ReadWrite);
+
+    service.removeSharedFiles(new Set([11, 99]));
+    expect(service.sharedFiles().map((file) => file.id)).toEqual([12, 10]);
+    expect(service.sharedFiles().find((file) => file.id === 12)?.fileName).toBe(
+      'beta.txt',
+    );
+  });
+
+  it('updates user upload progress and completion without adding missing files', async () => {
+    setup('/disc/home');
+    await loadUserFiles([
+      createAppFile(1, 'upload.bin', {
+        fileStatus: FileStatus.Incomplete,
+        progressStatus: ProgressStatus.Stopped,
+      }),
+      createAppFile(2, 'other.bin'),
+    ]);
+
+    service.updateFileUploadProgress({
+      fileId: 1,
+      progress: 45,
+      status: UploadStatus.InProgress,
+    });
+    expect(service.userFiles().find((file) => file.id === 1)).toMatchObject({
+      uploadProgress: 45,
+      progressStatus: ProgressStatus.Started,
+    });
+
+    service.updateFileUploadProgress({
+      fileId: 1,
+      progress: 60,
+      status: UploadStatus.Stopping,
+    });
+    expect(service.userFiles().find((file) => file.id === 1)).toMatchObject({
+      uploadProgress: 60,
+      progressStatus: ProgressStatus.Stopping,
+    });
+
+    service.updateFileUploadProgress({
+      fileId: 99,
+      progress: 100,
+      status: UploadStatus.InProgress,
+    });
+    service.updateFileUploadProgress({
+      fileId: null,
+      progress: 100,
+      status: UploadStatus.InProgress,
+    });
+    expect(service.userFiles()).toHaveLength(2);
+    expect(service.userFiles().find((file) => file.id === 1)).toMatchObject({
+      uploadProgress: 60,
+      progressStatus: ProgressStatus.Stopping,
+      fileStatus: FileStatus.Incomplete,
+    });
+    expect(
+      service.userFiles().find((file) => file.id === 2)?.uploadProgress,
+    ).toBe(null);
+
+    service.completeUploadFile(1);
+    service.completeUploadFile(99);
+    expect(service.userFiles().find((file) => file.id === 1)).toMatchObject({
+      uploadProgress: 60,
+      progressStatus: ProgressStatus.Stopping,
+      fileStatus: FileStatus.Completed,
+    });
+    expect(service.userFiles()).toHaveLength(2);
+
+    service.updateFileUploadProgress({
+      fileId: 1,
+      progress: null,
+      status: UploadStatus.Stopped,
+    });
+    expect(service.userFiles().find((file) => file.id === 1)).toMatchObject({
+      uploadProgress: null,
+      progressStatus: ProgressStatus.Stopped,
+      fileStatus: FileStatus.Completed,
+    });
+  });
+
+  it('updates upload progress and completion in the shared list when in shared mode', async () => {
+    setup('/disc/shared-with-me');
+    await loadSharedFiles([
+      createSharedFile(1, 'shared-upload.bin', {
+        fileStatus: FileStatus.Incomplete,
+      }),
+      createSharedFile(2, 'other-shared.bin'),
+    ]);
+
+    service.updateFileUploadProgress({
+      fileId: 1,
+      progress: 70,
+      status: UploadStatus.InProgress,
+    });
+    service.completeUploadFile(1);
+
+    expect(service.sharedFiles().find((file) => file.id === 1)).toMatchObject({
+      uploadProgress: 70,
+      progressStatus: ProgressStatus.Started,
+      fileStatus: FileStatus.Completed,
+    });
+    expect(
+      service.sharedFiles().find((file) => file.id === 2)?.uploadProgress,
+    ).toBe(null);
+    expect(service.userFiles()).toEqual([]);
+  });
+
+  it('sorts incomplete third-party uploads ahead of other user files', async () => {
+    setup('/disc/home', 1);
+    await loadUserFiles([
+      createAppFile(1, 'alpha-own-upload.bin', {
+        createdBy: 1,
+        fileStatus: FileStatus.Incomplete,
+      }),
+      createAppFile(2, 'beta-complete.bin', {
+        createdBy: 1,
+        fileStatus: FileStatus.Completed,
+      }),
+      createAppFile(3, 'zeta-third-party-upload.bin', {
+        createdBy: 2,
+        fileStatus: FileStatus.Incomplete,
+      }),
+    ]);
+
+    expect(service.userFiles().map((file) => file.id)).toEqual([3, 1, 2]);
   });
 });
