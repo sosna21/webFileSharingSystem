@@ -3,7 +3,12 @@ import {
   provideHttpClientTesting,
   HttpTestingController,
 } from '@angular/common/http/testing';
-import { ApplicationRef, signal } from '@angular/core';
+import {
+  ApplicationRef,
+  createEnvironmentInjector,
+  EnvironmentInjector,
+  signal,
+} from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import {
   Event as RouterEvent,
@@ -11,7 +16,7 @@ import {
   NavigationStart,
   Router,
 } from '@angular/router';
-import { Subject, of } from 'rxjs';
+import { Subject } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { AppFile } from '../models/app-file.model';
 import {
@@ -26,10 +31,10 @@ import { SharedFile } from '../models/shared-file.model';
 import { UploadStatus } from '../models/upload-progress-info.model';
 import { User } from '../models/user.model';
 import { AuthenticationService } from './authentication.service';
-import { FileApiService } from './api/file-api.service';
 import { FileViewService } from './file-view.service';
 
 const fileUrl = `${environment.apiUrl}/File`;
+const activeUploadsUrl = `${environment.apiUrl}/upload/active`;
 
 function createBaseFile(
   id: number,
@@ -118,7 +123,11 @@ describe('FileViewService', () => {
   let routerNavigate: ReturnType<typeof vi.fn<Router['navigate']>>;
   let navigationId: number;
 
-  function setup(initialUrl: string, currentUserId: number | null = null) {
+  function setup(
+    initialUrl: string,
+    currentUserId: number | null = null,
+    injectService = true,
+  ) {
     routerUrl = initialUrl;
     routerEvents = new Subject<RouterEvent>();
     routerNavigate = vi.fn<Router['navigate']>();
@@ -147,16 +156,10 @@ describe('FileViewService', () => {
             currentUser,
           } satisfies Pick<AuthenticationService, 'currentUser'>,
         },
-        {
-          provide: FileApiService,
-          useValue: {
-            getActiveUploads: () => of([]),
-          } satisfies Pick<FileApiService, 'getActiveUploads'>,
-        },
       ],
     });
 
-    service = TestBed.inject(FileViewService);
+    if (injectService) service = TestBed.inject(FileViewService);
     httpTesting = TestBed.inject(HttpTestingController);
   }
 
@@ -219,8 +222,21 @@ describe('FileViewService', () => {
     TestBed.tick();
   }
 
+  async function flushHttpResourceEffects() {
+    await Promise.resolve();
+    TestBed.tick();
+    await Promise.resolve();
+    TestBed.tick();
+  }
+
+  async function advancePollingInterval() {
+    await vi.advanceTimersByTimeAsync(3000);
+    TestBed.tick();
+  }
+
   afterEach(() => {
     httpTesting?.verify();
+    vi.useRealTimers();
   });
 
   it.each([
@@ -1196,6 +1212,232 @@ describe('FileViewService', () => {
       service.sharedFiles().find((file) => file.id === 2)?.uploadProgress,
     ).toBe(null);
     expect(service.userFiles()).toEqual([]);
+  });
+
+  it('polls for active third-party uploads and applies matching progress and completion results', async () => {
+    vi.useFakeTimers();
+    setup('/disc/home/folder/42', 1);
+    TestBed.tick();
+
+    const filesRequest = httpTesting.expectOne((req) =>
+      req.url.startsWith(`${fileUrl}/GetAll?`),
+    );
+    const breadcrumbsRequest = httpTesting.expectOne(
+      `${fileUrl}/GetFilePath/42`,
+    );
+    filesRequest.flush(
+      createResponse([
+        createAppFile(1, 'active-upload.bin', {
+          createdBy: 2,
+          fileStatus: FileStatus.Incomplete,
+          uploadProgress: 12,
+          progressStatus: ProgressStatus.Started,
+        }),
+        createAppFile(2, 'completed-upload.bin', {
+          createdBy: 2,
+          fileStatus: FileStatus.Incomplete,
+          uploadProgress: 80,
+          progressStatus: ProgressStatus.Stopping,
+        }),
+        createAppFile(3, 'unrelated.txt'),
+      ]),
+    );
+    breadcrumbsRequest.flush([]);
+    await flushHttpResourceEffects();
+
+    httpTesting.expectNone(activeUploadsUrl);
+    await advancePollingInterval();
+
+    const activeUploadsRequest = httpTesting.expectOne(
+      `${activeUploadsUrl}?directoryId=42`,
+    );
+    activeUploadsRequest.flush([
+      {
+        fileId: 1,
+        persistenceMap: new Uint8Array(),
+        uploadProgress: 45,
+        status: FileStatus.Incomplete,
+      },
+      {
+        fileId: 2,
+        persistenceMap: new Uint8Array(),
+        uploadProgress: 100,
+        status: FileStatus.Completed,
+      },
+      {
+        fileId: 99,
+        persistenceMap: new Uint8Array(),
+        uploadProgress: 100,
+        status: FileStatus.Completed,
+      },
+    ]);
+    await flushHttpResourceEffects();
+
+    expect(service.userFiles()).toHaveLength(3);
+    expect(service.userFiles().find((file) => file.id === 1)).toMatchObject({
+      fileStatus: FileStatus.Incomplete,
+      uploadProgress: 45,
+      progressStatus: ProgressStatus.Stopped,
+    });
+    expect(service.userFiles().find((file) => file.id === 2)).toMatchObject({
+      fileStatus: FileStatus.Completed,
+      uploadProgress: 80,
+      progressStatus: ProgressStatus.Stopped,
+    });
+    expect(service.userFiles().find((file) => file.id === 3)).toMatchObject({
+      fileStatus: FileStatus.Completed,
+      uploadProgress: null,
+    });
+  });
+
+  it('keeps uploads unreported by an empty or later response unchanged', async () => {
+    vi.useFakeTimers();
+    setup('/disc/home', 1);
+    TestBed.tick();
+    httpTesting
+      .expectOne((req) => req.url.startsWith(`${fileUrl}/GetAll?`))
+      .flush(
+        createResponse([
+          createAppFile(1, 'still-uploading.bin', {
+            createdBy: 2,
+            fileStatus: FileStatus.Incomplete,
+            uploadProgress: 30,
+            progressStatus: ProgressStatus.Stopped,
+          }),
+          createAppFile(2, 'unrelated.txt'),
+        ]),
+      );
+    await flushHttpResourceEffects();
+
+    await advancePollingInterval();
+    httpTesting.expectOne(activeUploadsUrl).flush([]);
+    await flushHttpResourceEffects();
+
+    expect(service.userFiles().find((file) => file.id === 1)).toMatchObject({
+      fileStatus: FileStatus.Incomplete,
+      uploadProgress: 30,
+      progressStatus: ProgressStatus.Stopped,
+    });
+    expect(service.userFiles().find((file) => file.id === 2)?.fileName).toBe(
+      'unrelated.txt',
+    );
+
+    await advancePollingInterval();
+    httpTesting
+      .expectOne(activeUploadsUrl)
+      .flush([
+        {
+          fileId: 99,
+          persistenceMap: new Uint8Array(),
+          uploadProgress: 100,
+          status: FileStatus.Completed,
+        },
+      ]);
+    await flushHttpResourceEffects();
+
+    expect(service.userFiles()).toHaveLength(2);
+    expect(service.userFiles().find((file) => file.id === 1)).toMatchObject({
+      fileStatus: FileStatus.Incomplete,
+      uploadProgress: 30,
+      progressStatus: ProgressStatus.Stopped,
+    });
+  });
+
+  it('continues polling after an active-upload API error without changing existing files', async () => {
+    vi.useFakeTimers();
+    setup('/disc/home', 1);
+    TestBed.tick();
+    httpTesting
+      .expectOne((req) => req.url.startsWith(`${fileUrl}/GetAll?`))
+      .flush(
+        createResponse([
+          createAppFile(1, 'active-upload.bin', {
+            createdBy: 2,
+            fileStatus: FileStatus.Incomplete,
+            uploadProgress: 20,
+            progressStatus: ProgressStatus.Started,
+          }),
+        ]),
+      );
+    await flushHttpResourceEffects();
+
+    await advancePollingInterval();
+    httpTesting
+      .expectOne(activeUploadsUrl)
+      .flush('Upload polling failed', {
+        status: 500,
+        statusText: 'Server Error',
+      });
+    await flushHttpResourceEffects();
+
+    expect(service.userFiles()).toMatchObject([
+      {
+        id: 1,
+        fileStatus: FileStatus.Incomplete,
+        uploadProgress: 20,
+        progressStatus: ProgressStatus.Stopped,
+      },
+    ]);
+
+    await advancePollingInterval();
+    const nextPoll = httpTesting.expectOne(activeUploadsUrl);
+    nextPoll.flush([]);
+    await flushHttpResourceEffects();
+    expect(service.userFiles()).toHaveLength(1);
+  });
+
+  it('does not request active uploads when no incomplete third-party upload is present', async () => {
+    vi.useFakeTimers();
+    setup('/disc/home', 1);
+    TestBed.tick();
+    httpTesting
+      .expectOne((req) => req.url.startsWith(`${fileUrl}/GetAll?`))
+      .flush(
+        createResponse([
+          createAppFile(1, 'own-upload.bin', {
+            createdBy: 1,
+            fileStatus: FileStatus.Incomplete,
+          }),
+          createAppFile(2, 'completed.txt'),
+        ]),
+      );
+    await flushHttpResourceEffects();
+
+    await advancePollingInterval();
+
+    httpTesting.expectNone(activeUploadsUrl);
+    expect(service.userFiles()).toHaveLength(2);
+  });
+
+  it('stops active-upload polling after the service injection context is destroyed', async () => {
+    vi.useFakeTimers();
+    setup('/disc/home', 1, false);
+    const serviceInjector = createEnvironmentInjector(
+      [FileViewService],
+      TestBed.inject(EnvironmentInjector),
+    );
+    service = serviceInjector.get(FileViewService);
+    TestBed.tick();
+    httpTesting
+      .expectOne((req) => req.url.startsWith(`${fileUrl}/GetAll?`))
+      .flush(
+        createResponse([
+          createAppFile(1, 'active-upload.bin', {
+            createdBy: 2,
+            fileStatus: FileStatus.Incomplete,
+          }),
+        ]),
+      );
+    await flushHttpResourceEffects();
+
+    await advancePollingInterval();
+    httpTesting.expectOne(activeUploadsUrl).flush([]);
+    await flushHttpResourceEffects();
+
+    serviceInjector.destroy();
+    await vi.advanceTimersByTimeAsync(6000);
+
+    httpTesting.expectNone(activeUploadsUrl);
   });
 
   it('sorts incomplete third-party uploads ahead of other user files', async () => {
