@@ -97,6 +97,44 @@ function createSharedFile(
   };
 }
 
+function createDirectoryAppFile(
+  fileId: number,
+  fileName: string,
+  parentId: number | null,
+): AppFile {
+  return {
+    id: fileId,
+    parentId,
+    fileName,
+    mimeType: null,
+    size: 0,
+    isDirectory: true,
+    fileStatus: FileStatus.Completed,
+    progressStatus: null,
+    partialFileInfo: null,
+    uploadProgress: null,
+    createdBy: 1,
+    createdByUserName: 'Test user',
+    isFavourite: false,
+    isShared: false,
+    sharedUntil: null,
+    modificationDate: '2025-01-02T00:00:00.000Z',
+  };
+}
+
+function getStartFileName(request: TestRequest): string {
+  const body: unknown = request.request.body;
+  if (
+    typeof body !== 'object' ||
+    body === null ||
+    !('fileName' in body) ||
+    typeof body.fileName !== 'string'
+  ) {
+    throw new Error('Expected the start request to contain a file name');
+  }
+  return body.fileName;
+}
+
 describe('FileUploadService', () => {
   let service: FileUploadService;
   let httpTesting: HttpTestingController;
@@ -470,5 +508,267 @@ describe('FileUploadService', () => {
       fileId: sharedFile.id,
       progress: 1,
     });
+  });
+
+  it('creates nested directories sequentially and uploads into the returned nested directory', () => {
+    const file = createFile(7, 'nested.txt');
+    const topLevelDirectory = createDirectoryAppFile(
+      201,
+      'alpha',
+      currentParentId,
+    );
+    const nestedDirectory = createDirectoryAppFile(
+      202,
+      'beta',
+      topLevelDirectory.id,
+    );
+    const uploadedFile = createAppFile(
+      203,
+      file,
+      nestedDirectory.id,
+      createPartialFileInfo(203, file.size, file.size, 1, file.size),
+    );
+
+    service
+      .uploadFiles(
+        [{ path: 'alpha/beta/' }, { path: 'alpha/' }],
+        [{ file, path: 'alpha/beta/nested.txt' }],
+        currentParentId,
+      )
+      .subscribe();
+
+    const topLevelRequest = httpTesting.expectOne(
+      `${uploadUrl}/EnsureDirectory`,
+    );
+    expect(topLevelRequest.request.method).toBe('POST');
+    expect(topLevelRequest.request.body).toEqual({
+      parentId: currentParentId,
+      folders: ['alpha'],
+    });
+    httpTesting.expectNone(`${uploadUrl}/EnsureDirectory`);
+
+    topLevelRequest.flush(topLevelDirectory);
+    expect(addUserFileIfNotExists).toHaveBeenCalledExactlyOnceWith(
+      topLevelDirectory,
+    );
+    expect(userFiles()).toEqual([topLevelDirectory]);
+
+    const nestedRequest = httpTesting.expectOne(
+      `${uploadUrl}/EnsureDirectory`,
+    );
+    expect(nestedRequest.request.method).toBe('POST');
+    expect(nestedRequest.request.body).toEqual({
+      parentId: currentParentId,
+      folders: ['alpha', 'beta'],
+    });
+    httpTesting.expectNone(`${uploadUrl}/EnsureDirectory`);
+
+    nestedRequest.flush(nestedDirectory);
+    expect(addUserFileIfNotExists).toHaveBeenCalledExactlyOnceWith(
+      topLevelDirectory,
+    );
+    expect(userFiles()).toEqual([topLevelDirectory]);
+
+    const startRequest = httpTesting.expectOne(`${uploadUrl}/Start`);
+    expect(startRequest.request.body).toEqual({
+      fileName: file.name,
+      size: file.size,
+      lastModificationDate: new Date(file.lastModified),
+      mimeType: file.type,
+      parentId: nestedDirectory.id,
+    });
+    startRequest.flush(uploadedFile);
+
+    expect(httpTesting.match(`${uploadUrl}/EnsureDirectory`)).toHaveLength(0);
+    expect(userFiles()).toEqual([topLevelDirectory]);
+
+    expectChunkRequest(uploadedFile.id, 0, file.size).flush(null);
+    httpTesting
+      .expectOne(`${uploadUrl}/${uploadedFile.id}/Complete`)
+      .flush({});
+
+    expect(service.uploadProgresses()[uploadedFile.id]).toEqual({
+      status: UploadStatus.Completed,
+      parentId: nestedDirectory.id,
+      fileId: uploadedFile.id,
+      progress: 1,
+    });
+    expect(userFiles()).toEqual([topLevelDirectory]);
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(
+      'Upload complete',
+      '1 file uploaded successfully.',
+      MessageSeverity.success,
+    );
+  });
+
+  it('limits concurrent file uploads to four and reports the plural success summary', () => {
+    const files = Array.from({ length: 5 }, (_, index) =>
+      createFile(4, `parallel-${index + 1}.txt`),
+    );
+    const fileIds = new Map(
+      files.map((file, index) => [file.name, 301 + index]),
+    );
+    const filesByName = new Map(files.map((file) => [file.name, file]));
+
+    service
+      .uploadFiles(
+        [],
+        files.map((file) => ({ file, path: file.name })),
+        currentParentId,
+      )
+      .subscribe();
+
+    const initialStartRequests = httpTesting.match(
+      (request) =>
+        request.url === `${uploadUrl}/Start` && request.method === 'POST',
+    );
+    expect(initialStartRequests).toHaveLength(4);
+
+    const initiallyStartedNames = new Set(
+      initialStartRequests.map(getStartFileName),
+    );
+    expect(initiallyStartedNames.size).toBe(4);
+    const queuedFile = files.find(
+      (file) => !initiallyStartedNames.has(file.name),
+    );
+    if (!queuedFile) {
+      throw new Error('Expected one file to wait for an upload slot');
+    }
+
+    for (const request of initialStartRequests) {
+      const fileName = getStartFileName(request);
+      const file = filesByName.get(fileName);
+      const fileId = fileIds.get(fileName);
+      if (!file || fileId === undefined) {
+        throw new Error(`Unexpected start request for '${fileName}'`);
+      }
+
+      request.flush(
+        createAppFile(
+          fileId,
+          file,
+          currentParentId,
+          createPartialFileInfo(fileId, file.size, file.size, 1, file.size),
+        ),
+      );
+    }
+
+    expect(service.activeUploads()).toHaveLength(4);
+
+    const initialChunkRequests = httpTesting.match((request) =>
+      request.url.includes('/Chunk/0'),
+    );
+    expect(initialChunkRequests).toHaveLength(4);
+
+    const firstChunkRequest = initialChunkRequests[0];
+    if (!firstChunkRequest) {
+      throw new Error('Expected an initial chunk request');
+    }
+    const firstCompletedFileId = Array.from(fileIds.values()).find(
+      (fileId) =>
+        firstChunkRequest.request.url ===
+        `${uploadUrl}/${fileId}/Chunk/0`,
+    );
+    if (firstCompletedFileId === undefined) {
+      throw new Error('Could not identify the initial chunk request');
+    }
+
+    firstChunkRequest.flush(null);
+    httpTesting.expectNone(`${uploadUrl}/Start`);
+    const firstCompletionRequest = httpTesting.expectOne(
+      `${uploadUrl}/${firstCompletedFileId}/Complete`,
+    );
+    firstCompletionRequest.flush({});
+
+    const queuedStartRequest = httpTesting.expectOne(`${uploadUrl}/Start`);
+    expect(getStartFileName(queuedStartRequest)).toBe(queuedFile.name);
+    const queuedFileId = fileIds.get(queuedFile.name);
+    if (queuedFileId === undefined) {
+      throw new Error('Could not identify the queued file');
+    }
+    queuedStartRequest.flush(
+      createAppFile(
+        queuedFileId,
+        queuedFile,
+        currentParentId,
+        createPartialFileInfo(
+          queuedFileId,
+          queuedFile.size,
+          queuedFile.size,
+          1,
+          queuedFile.size,
+        ),
+      ),
+    );
+
+    for (const request of initialChunkRequests) {
+      if (request === firstChunkRequest) continue;
+
+      const completedFileId = Array.from(fileIds.values()).find(
+        (fileId) =>
+          request.request.url === `${uploadUrl}/${fileId}/Chunk/0`,
+      );
+      if (completedFileId === undefined) {
+        throw new Error('Could not identify an initial chunk request');
+      }
+
+      request.flush(null);
+      httpTesting
+        .expectOne(`${uploadUrl}/${completedFileId}/Complete`)
+        .flush({});
+    }
+
+    expectChunkRequest(queuedFileId, 0, queuedFile.size).flush(null);
+    httpTesting.expectOne(`${uploadUrl}/${queuedFileId}/Complete`).flush({});
+
+    for (const fileId of fileIds.values()) {
+      expect(service.uploadProgresses()[fileId]).toEqual({
+        status: UploadStatus.Completed,
+        parentId: currentParentId,
+        fileId,
+        progress: 1,
+      });
+    }
+    expect(service.activeUploads()).toEqual([]);
+    expect(userFiles()).toHaveLength(5);
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(
+      'Upload complete',
+      '5 files uploaded successfully.',
+      MessageSeverity.success,
+    );
+  });
+
+  it('completes an upload to a non-active destination without inserting it into the current view', () => {
+    const destinationId = currentParentId + 1;
+    const file = createFile(9, 'other-folder.txt');
+    const appFile = createAppFile(
+      401,
+      file,
+      destinationId,
+      createPartialFileInfo(401, file.size, file.size, 1, file.size),
+    );
+
+    service.upload(file, destinationId).subscribe();
+
+    const startRequest = httpTesting.expectOne(`${uploadUrl}/Start`);
+    startRequest.flush(appFile);
+
+    expect(updateCurrentUserUsedSpace).toHaveBeenCalledExactlyOnceWith(
+      file.size,
+    );
+    expect(addUserFileIfNotExists).not.toHaveBeenCalled();
+    expect(userFiles()).toEqual([]);
+
+    expectChunkRequest(appFile.id, 0, file.size).flush(null);
+    httpTesting.expectOne(`${uploadUrl}/${appFile.id}/Complete`).flush({});
+
+    expect(service.uploadProgresses()[appFile.id]).toEqual({
+      status: UploadStatus.Completed,
+      parentId: destinationId,
+      fileId: appFile.id,
+      progress: 1,
+    });
+    expect(service.activeUploads()).toEqual([]);
+    expect(userFiles()).toEqual([]);
   });
 });
