@@ -6,6 +6,7 @@ import {
 } from '@angular/common/http/testing';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import { Subscription } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { AppFile } from '../models/app-file.model';
 import { FileStatus } from '../models/base-file.model';
@@ -138,6 +139,7 @@ function getStartFileName(request: TestRequest): string {
 describe('FileUploadService', () => {
   let service: FileUploadService;
   let httpTesting: HttpTestingController;
+  let uploadSubscriptions: Subscription[];
   let mode: ReturnType<typeof signal<FileViewMode>>;
   let parentId: ReturnType<typeof signal<number | null>>;
   let userFiles: ReturnType<typeof signal<AppFile[]>>;
@@ -145,6 +147,7 @@ describe('FileUploadService', () => {
   let updateCurrentUserUsedSpace: ReturnType<
     typeof vi.fn<StorageService['updateCurrentUserUsedSpace']>
   >;
+  let refreshStorage: ReturnType<typeof vi.fn<StorageService['refresh']>>;
   let showToast: ReturnType<typeof vi.fn<ToastService['show']>>;
   let updateFileUploadProgress: ReturnType<
     typeof vi.fn<FileViewService['updateFileUploadProgress']>
@@ -190,8 +193,10 @@ describe('FileUploadService', () => {
     parentId = signal<number | null>(currentParentId);
     userFiles = signal<AppFile[]>([]);
     sharedFiles = signal<SharedFile[]>([]);
+    uploadSubscriptions = [];
     updateCurrentUserUsedSpace =
       vi.fn<StorageService['updateCurrentUserUsedSpace']>();
+    refreshStorage = vi.fn<StorageService['refresh']>();
     showToast = vi.fn<ToastService['show']>();
     updateFileUploadProgress =
       vi.fn<FileViewService['updateFileUploadProgress']>();
@@ -248,12 +253,20 @@ describe('FileUploadService', () => {
       | 'addSharedFileIfNotExists'
     >;
 
+    const storageDouble = {
+      updateCurrentUserUsedSpace,
+      refresh: refreshStorage,
+    } satisfies Pick<
+      StorageService,
+      'updateCurrentUserUsedSpace' | 'refresh'
+    >;
+
     TestBed.configureTestingModule({
       providers: [
         FileUploadService,
         provideHttpClient(),
         provideHttpClientTesting(),
-        { provide: StorageService, useValue: { updateCurrentUserUsedSpace } },
+        { provide: StorageService, useValue: storageDouble },
         { provide: ToastService, useValue: { show: showToast } },
         { provide: FileViewService, useValue: fileViewDouble },
       ],
@@ -264,6 +277,7 @@ describe('FileUploadService', () => {
   });
 
   afterEach(() => {
+    uploadSubscriptions.forEach((subscription) => subscription.unsubscribe());
     httpTesting.verify();
   });
 
@@ -770,5 +784,205 @@ describe('FileUploadService', () => {
     });
     expect(service.activeUploads()).toEqual([]);
     expect(userFiles()).toEqual([]);
+  });
+
+  it('pauses in-flight chunks and resumes only the chunks still missing', async () => {
+    const file = createFile(11, 'pause-resume.txt');
+    const appFile = createAppFile(
+      501,
+      file,
+      currentParentId,
+      createPartialFileInfo(501, 11, 4, 3, 3),
+    );
+    uploadSubscriptions.push(service.upload(file, currentParentId).subscribe());
+
+    httpTesting.expectOne(`${uploadUrl}/Start`).flush(appFile);
+
+    const firstChunkRequest = expectChunkRequest(appFile.id, 0, 4);
+    const secondChunkRequest = expectChunkRequest(appFile.id, 1, 4);
+    expect(service.activeUploads()).toHaveLength(1);
+    expect(service.activeUploadsInCurrentFolder()).toHaveLength(1);
+
+    service.pause(appFile.id);
+
+    expect(service.uploadProgresses()[appFile.id]).toEqual({
+      status: UploadStatus.Stopping,
+      parentId: currentParentId,
+      fileId: appFile.id,
+      progress: 0,
+    });
+    expect(service.activeUploads()).toEqual([]);
+    expect(service.activeUploadsInCurrentFolder()).toEqual([]);
+    expect(firstChunkRequest.cancelled).toBe(false);
+    expect(secondChunkRequest.cancelled).toBe(false);
+    httpTesting.expectNone(`${uploadUrl}/${appFile.id}/Chunk/2`);
+
+    firstChunkRequest.flush(null);
+    expect(service.uploadProgresses()[appFile.id]).toEqual({
+      status: UploadStatus.Stopping,
+      parentId: currentParentId,
+      fileId: appFile.id,
+      progress: 1 / 3,
+    });
+    httpTesting.expectNone(`${uploadUrl}/${appFile.id}/Chunk/2`);
+
+    secondChunkRequest.flush(null);
+    expect(service.uploadProgresses()[appFile.id]).toEqual({
+      status: UploadStatus.Stopped,
+      parentId: currentParentId,
+      fileId: appFile.id,
+      progress: 2 / 3,
+    });
+    expect(service.activeUploads()).toEqual([]);
+    httpTesting.expectNone(`${uploadUrl}/${appFile.id}/Chunk/2`);
+    httpTesting.expectNone(`${uploadUrl}/${appFile.id}/Complete`);
+
+    await service.resume(
+      { ...appFile, uploadProgress: 2 / 3 },
+      currentParentId,
+    );
+    const missingChunksRequest = httpTesting.expectOne(
+      `${uploadUrl}/${appFile.id}/MissingChunks`,
+    );
+    expect(missingChunksRequest.request.method).toBe('GET');
+    missingChunksRequest.flush([2]);
+
+    expect(service.uploadProgresses()[appFile.id]).toEqual({
+      status: UploadStatus.InProgress,
+      parentId: currentParentId,
+      fileId: appFile.id,
+      progress: 2 / 3,
+    });
+    httpTesting.expectNone(`${uploadUrl}/${appFile.id}/Chunk/0`);
+    httpTesting.expectNone(`${uploadUrl}/${appFile.id}/Chunk/1`);
+
+    const resumedChunkRequest = expectChunkRequest(appFile.id, 2, 3);
+    resumedChunkRequest.event({
+      type: HttpEventType.UploadProgress,
+      loaded: 1,
+      total: 3,
+    });
+    expect(service.uploadProgresses()[appFile.id]?.progress).toBeCloseTo(7 / 9);
+    httpTesting.expectNone(`${uploadUrl}/${appFile.id}/Complete`);
+
+    resumedChunkRequest.flush(null);
+    const completeRequest = httpTesting.expectOne(
+      `${uploadUrl}/${appFile.id}/Complete`,
+    );
+    expect(completeRequest.request.method).toBe('PUT');
+    completeRequest.flush({});
+
+    expect(httpTesting.match(`${uploadUrl}/${appFile.id}/Complete`)).toHaveLength(
+      0,
+    );
+    expect(service.uploadProgresses()[appFile.id]).toEqual({
+      status: UploadStatus.Completed,
+      parentId: currentParentId,
+      fileId: appFile.id,
+      progress: 1,
+    });
+    expect(service.activeUploads()).toEqual([]);
+    expect(service.activeUploadsInCurrentFolder()).toEqual([]);
+    expect(completeUploadFile).toHaveBeenCalledExactlyOnceWith(appFile.id);
+  });
+
+  it('cancels one active upload without affecting another', () => {
+    const cancelledFile = createFile(6, 'cancelled-upload.txt');
+    const activeFile = createFile(7, 'active-upload.txt');
+    const filesByName = new Map([
+      [cancelledFile.name, cancelledFile],
+      [activeFile.name, activeFile],
+    ]);
+    const idsByName = new Map([
+      [cancelledFile.name, 601],
+      [activeFile.name, 602],
+    ]);
+
+    uploadSubscriptions.push(
+      service.upload(cancelledFile, currentParentId).subscribe(),
+      service.upload(activeFile, currentParentId).subscribe(),
+    );
+
+    const startRequests = httpTesting.match(
+      (request) => request.url === `${uploadUrl}/Start`,
+    );
+    expect(startRequests).toHaveLength(2);
+    for (const request of startRequests) {
+      const fileName = getStartFileName(request);
+      const file = filesByName.get(fileName);
+      const fileId = idsByName.get(fileName);
+      if (!file || fileId === undefined) {
+        throw new Error(`Unexpected start request for '${fileName}'`);
+      }
+
+      request.flush(
+        createAppFile(
+          fileId,
+          file,
+          currentParentId,
+          createPartialFileInfo(fileId, file.size, file.size, 1, file.size),
+        ),
+      );
+    }
+
+    const cancelledFileId = idsByName.get(cancelledFile.name);
+    const activeFileId = idsByName.get(activeFile.name);
+    if (cancelledFileId === undefined || activeFileId === undefined) {
+      throw new Error('Expected IDs for both uploads');
+    }
+    const cancelledChunkRequest = expectChunkRequest(
+      cancelledFileId,
+      0,
+      cancelledFile.size,
+    );
+    const activeChunkRequest = expectChunkRequest(
+      activeFileId,
+      0,
+      activeFile.size,
+    );
+    const progressUpdateCount = updateFileUploadProgress.mock.calls.length;
+
+    expect(service.activeUploads()).toHaveLength(2);
+    expect(updateCurrentUserUsedSpace).toHaveBeenCalledTimes(2);
+
+    service.cancel(cancelledFileId);
+
+    expect(cancelledChunkRequest.cancelled).toBe(true);
+    expect(activeChunkRequest.cancelled).toBe(false);
+    expect(service.uploadProgresses()[cancelledFileId]).toBeUndefined();
+    expect(service.uploadProgresses()[activeFileId]?.status).toBe(
+      UploadStatus.InProgress,
+    );
+    expect(service.activeUploads()).toEqual([
+      expect.objectContaining({ fileId: activeFileId }),
+    ]);
+    expect(service.isUploading()).toBe(true);
+    expect(updateFileUploadProgress).toHaveBeenCalledTimes(
+      progressUpdateCount,
+    );
+    expect(completeUploadFile).not.toHaveBeenCalled();
+    expect(userFiles()).toHaveLength(2);
+    expect(
+      userFiles().find((file) => file.id === cancelledFileId)?.fileStatus,
+    ).toBe(FileStatus.Incomplete);
+    expect(updateCurrentUserUsedSpace).toHaveBeenCalledTimes(2);
+    expect(refreshStorage).not.toHaveBeenCalled();
+    httpTesting.expectNone(`${uploadUrl}/${cancelledFileId}/Complete`);
+
+    activeChunkRequest.flush(null);
+    httpTesting
+      .expectOne(`${uploadUrl}/${activeFileId}/Complete`)
+      .flush({});
+
+    expect(service.uploadProgresses()[activeFileId]).toEqual({
+      status: UploadStatus.Completed,
+      parentId: currentParentId,
+      fileId: activeFileId,
+      progress: 1,
+    });
+    expect(service.uploadProgresses()[cancelledFileId]).toBeUndefined();
+    expect(service.activeUploads()).toEqual([]);
+    expect(completeUploadFile).toHaveBeenCalledExactlyOnceWith(activeFileId);
+    expect(userFiles()).toHaveLength(2);
   });
 });
