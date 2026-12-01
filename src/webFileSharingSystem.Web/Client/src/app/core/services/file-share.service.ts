@@ -7,6 +7,7 @@ import { AddShareRequest } from '../models/add-share-request.model';
 import { bulkAction } from '../utils/bulk-action-util';
 import { MessageSeverity } from '../models/toast-info.model';
 import { FileOperationsService } from './file-operations.service';
+import { FileViewService } from './file-view.service';
 import { ToastService } from './toast.service';
 import { Share } from '../models/share.model';
 import { UpdateFileShareRequest } from '../models/update-share-request.model';
@@ -18,6 +19,7 @@ export class FileShareService {
   readonly sharesUrl = `${environment.apiUrl}/Share`;
   private readonly http = inject(HttpClient);
   private readonly fileOperations = inject(FileOperationsService);
+  private readonly fileView = inject(FileViewService);
   private readonly toast = inject(ToastService);
   private readonly modalService = inject(ModalService);
   private readonly downloadService = inject(DownloadService);
@@ -160,12 +162,15 @@ export class FileShareService {
       action: (item) => this.shareFile(item.file, item.shareRequest),
       beforeStart: (item) => this.fileOperations.setLoading(item.file.id, true),
       onSuccess: (item) => {
+        const currentFile =
+          this.fileView.userFiles().find((file) => file.id === item.file.id) ??
+          item.file;
         this.fileOperations.updateUserFile(item.file.id, {
           isShared: true,
           sharedUntil: this.mergeSharedTo(
-            item.file.sharedUntil,
+            currentFile.sharedUntil,
             item.shareRequest.ShareValidTo,
-            item.file.isShared,
+            currentFile.isShared,
           ),
         });
         this.fileOperations.setLoading(item.file.id, false);
