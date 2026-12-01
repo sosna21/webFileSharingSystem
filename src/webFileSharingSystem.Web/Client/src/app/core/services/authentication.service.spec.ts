@@ -1,0 +1,312 @@
+import {
+  HttpErrorResponse,
+  provideHttpClient,
+} from '@angular/common/http';
+import {
+  HttpTestingController,
+  provideHttpClientTesting,
+} from '@angular/common/http/testing';
+import { TestBed } from '@angular/core/testing';
+import { Router } from '@angular/router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { User } from '../models/user.model';
+import { AuthenticationService } from './authentication.service';
+import { JwtTokenService } from './jwt-token.service';
+import { LocalStorageManagementService } from './local-storage-management.service';
+import { environment } from '../../../environments/environment';
+
+interface LoginResponse {
+  user: Omit<PersistedLoginUser, 'token' | 'roles'>;
+  tokens: {
+    token: string;
+    refreshToken: string;
+  };
+}
+
+interface PersistedLoginUser extends User {
+  usedSpace: number;
+  quota: number;
+}
+
+function createAccessToken(expiration: string): string {
+  return `header.${btoa(
+    JSON.stringify({
+      nameid: '42',
+      role: 'User',
+      exp: expiration,
+    }),
+  )}.signature`;
+}
+
+function createExpiredUser(): User {
+  return {
+    id: 42,
+    userName: 'ada',
+    emailAddress: 'ada@example.test',
+    token: createAccessToken('1'),
+    roles: ['User'],
+    photoUrl: null,
+    photoMimeType: null,
+    photoSize: null,
+    photoUpdatedAt: null,
+  };
+}
+
+describe('AuthenticationService', () => {
+  let service: AuthenticationService;
+  let jwtTokenService: JwtTokenService;
+  let localStorageManager: LocalStorageManagementService;
+  let httpTesting: HttpTestingController;
+
+  const routerDouble = {
+    navigate: vi.fn<Router['navigate']>(() => Promise.resolve(true)),
+  } satisfies Pick<Router, 'navigate'>;
+
+  beforeEach(() => {
+    localStorage.clear();
+    routerDouble.navigate.mockClear();
+
+    TestBed.configureTestingModule({
+      providers: [
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        AuthenticationService,
+        JwtTokenService,
+        LocalStorageManagementService,
+        { provide: Router, useValue: routerDouble },
+      ],
+    });
+
+    jwtTokenService = TestBed.inject(JwtTokenService);
+    localStorageManager = TestBed.inject(LocalStorageManagementService);
+    httpTesting = TestBed.inject(HttpTestingController);
+  });
+
+  const initializeService = (persistedUser?: User) => {
+    if (persistedUser) {
+      localStorageManager.saveUser(persistedUser);
+    }
+
+    service = TestBed.inject(AuthenticationService);
+  };
+
+  afterEach(() => {
+    httpTesting.verify();
+    localStorage.clear();
+  });
+
+  it('authenticates and persists the user after a successful password login', () => {
+    initializeService();
+    const accessToken = createAccessToken('4102444800');
+    const response: LoginResponse = {
+      user: {
+        id: 42,
+        userName: 'ada',
+        emailAddress: 'ada@example.test',
+        usedSpace: 120,
+        quota: 1000,
+        photoUrl: null,
+        photoMimeType: null,
+        photoSize: null,
+        photoUpdatedAt: null,
+      },
+      tokens: {
+        token: accessToken,
+        refreshToken: 'refresh-token',
+      },
+    };
+    const expectedUser: PersistedLoginUser = {
+      ...response.user,
+      token: accessToken,
+      roles: ['User'],
+    };
+    const setTokenAndUpdateUserInfo = vi.spyOn(
+      jwtTokenService,
+      'setTokenAndUpdateUserInfo',
+    );
+
+    let returnedUser: User | undefined;
+    service.login('ada', 'correct-password').subscribe((user) => {
+      returnedUser = user;
+    });
+
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/Login`,
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual({
+      username: 'ada',
+      password: 'correct-password',
+    });
+    expect(request.request.withCredentials).toBe(true);
+
+    request.flush(response);
+
+    expect(returnedUser).toEqual(expectedUser);
+    expect(service.currentUser()).toEqual(expectedUser);
+    expect(service.isAuthenticated()).toBe(true);
+    expect(setTokenAndUpdateUserInfo).toHaveBeenCalledExactlyOnceWith(
+      expectedUser,
+    );
+    expect(localStorageManager.getUser()).toEqual(expectedUser);
+  });
+
+  it('propagates a login HTTP failure without setting or persisting a user', () => {
+    initializeService();
+    const setTokenAndUpdateUserInfo = vi.spyOn(
+      jwtTokenService,
+      'setTokenAndUpdateUserInfo',
+    );
+    const setToken = vi.spyOn(jwtTokenService, 'setToken');
+    const loginError = vi.fn<(error: unknown) => void>();
+
+    service.login('ada', 'wrong-password').subscribe({
+      error: loginError,
+    });
+
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/Login`,
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.withCredentials).toBe(true);
+    request.flush(
+      { message: 'Invalid username or password' },
+      { status: 400, statusText: 'Bad Request' },
+    );
+
+    expect(loginError).toHaveBeenCalledExactlyOnceWith(
+      expect.any(HttpErrorResponse),
+    );
+    const [error] = loginError.mock.calls[0];
+    expect(error).toBeInstanceOf(HttpErrorResponse);
+    expect(error).toMatchObject({
+      status: 400,
+      statusText: 'Bad Request',
+      error: { message: 'Invalid username or password' },
+    });
+    expect(service.currentUser()).toBeNull();
+    expect(service.isAuthenticated()).toBe(false);
+    expect(localStorageManager.getUser()).toBeNull();
+    expect(setTokenAndUpdateUserInfo).not.toHaveBeenCalled();
+    expect(setToken).not.toHaveBeenCalled();
+  });
+
+  it('clears persisted and JWT state after a successful logout', () => {
+    const user = createExpiredUser();
+    initializeService(user);
+
+    expect(service.currentUser()).toEqual(user);
+    expect(jwtTokenService.isTokenExpired()).toBe(true);
+
+    service.logout().subscribe();
+
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/Revoke`,
+    );
+    expect(request.request.method).toBe('PUT');
+    expect(request.request.body).toEqual({});
+    expect(request.request.withCredentials).toBe(true);
+    request.flush(null);
+
+    expect(service.currentUser()).toBeNull();
+    expect(service.isAuthenticated()).toBe(false);
+    expect(localStorageManager.getUser()).toBeNull();
+    expect(jwtTokenService.isTokenExpired()).toBe(false);
+  });
+
+  it('clears persisted and JWT state when logout fails', () => {
+    const user = createExpiredUser();
+    initializeService(user);
+    const logoutError = vi.fn<(error: unknown) => void>();
+
+    expect(jwtTokenService.isTokenExpired()).toBe(true);
+
+    service.logout().subscribe({ error: logoutError });
+
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/Revoke`,
+    );
+    expect(request.request.method).toBe('PUT');
+    expect(request.request.body).toEqual({});
+    expect(request.request.withCredentials).toBe(true);
+    request.flush(
+      { message: 'Revoke failed' },
+      { status: 503, statusText: 'Service Unavailable' },
+    );
+
+    expect(logoutError).toHaveBeenCalledExactlyOnceWith(
+      expect.any(HttpErrorResponse),
+    );
+    const [error] = logoutError.mock.calls[0];
+    expect(error).toBeInstanceOf(HttpErrorResponse);
+    expect(error).toMatchObject({
+      status: 503,
+      statusText: 'Service Unavailable',
+      error: { message: 'Revoke failed' },
+    });
+    expect(service.currentUser()).toBeNull();
+    expect(service.isAuthenticated()).toBe(false);
+    expect(localStorageManager.getUser()).toBeNull();
+    expect(jwtTokenService.isTokenExpired()).toBe(false);
+  });
+
+  it('clears persisted and JWT state when logout is unsubscribed', () => {
+    const user = createExpiredUser();
+    initializeService(user);
+
+    expect(jwtTokenService.isTokenExpired()).toBe(true);
+
+    const subscription = service.logout().subscribe();
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/Revoke`,
+    );
+    expect(request.request.method).toBe('PUT');
+    expect(request.request.body).toEqual({});
+    expect(request.request.withCredentials).toBe(true);
+
+    subscription.unsubscribe();
+
+    expect(request.cancelled).toBe(true);
+    expect(service.currentUser()).toBeNull();
+    expect(service.isAuthenticated()).toBe(false);
+    expect(localStorageManager.getUser()).toBeNull();
+    expect(jwtTokenService.isTokenExpired()).toBe(false);
+  });
+
+  it('clears persisted and JWT state and navigates after refresh fails', () => {
+    const user = createExpiredUser();
+    initializeService(user);
+    const refreshError = vi.fn<(error: unknown) => void>();
+
+    expect(jwtTokenService.isTokenExpired()).toBe(true);
+
+    service.refreshToken().subscribe({ error: refreshError });
+
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/Refresh`,
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual({ token: user.token });
+    expect(request.request.withCredentials).toBe(true);
+    request.flush(
+      { message: 'Refresh failed' },
+      { status: 401, statusText: 'Unauthorized' },
+    );
+
+    expect(refreshError).toHaveBeenCalledExactlyOnceWith(
+      expect.any(HttpErrorResponse),
+    );
+    const [error] = refreshError.mock.calls[0];
+    expect(error).toBeInstanceOf(HttpErrorResponse);
+    expect(error).toMatchObject({
+      status: 401,
+      statusText: 'Unauthorized',
+      error: { message: 'Refresh failed' },
+    });
+    expect(service.currentUser()).toBeNull();
+    expect(service.isAuthenticated()).toBe(false);
+    expect(localStorageManager.getUser()).toBeNull();
+    expect(jwtTokenService.isTokenExpired()).toBe(false);
+    expect(routerDouble.navigate).toHaveBeenCalledExactlyOnceWith(['/login']);
+  });
+});
