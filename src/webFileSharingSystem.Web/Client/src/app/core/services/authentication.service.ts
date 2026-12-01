@@ -127,5 +127,6 @@ export class AuthenticationService {
   private removeUser() {
     this.localStorageManager.removeUser();
     this._currentUser.set(null);
+    this.jwtService.clearToken();
   }
 }
