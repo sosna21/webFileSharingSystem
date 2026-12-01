@@ -88,7 +88,7 @@ export class FileShareService {
       toast: (title, msg, severity) => this.toast.show(title, msg, severity),
       successMessage: (count) => ({
         title: $localize`Share Cancellation`,
-        message: $localize`Cancelled {count} share(s) successfully`,
+        message: $localize`Cancelled ${count} share(s) successfully`,
       }),
     });
     return true;
