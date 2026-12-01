@@ -104,6 +104,87 @@ describe('AuthenticationService', () => {
     localStorage.clear();
   });
 
+  it('initializes authentication state and JWT claims from the persisted user', () => {
+    const user: User = {
+      ...createExpiredUser(),
+      token: createAccessToken('4102444800'),
+    };
+    const setToken = vi.spyOn(jwtTokenService, 'setToken');
+
+    initializeService(user);
+
+    expect(service.currentUser()).toEqual(user);
+    expect(service.isAuthenticated()).toBe(true);
+    expect(setToken).toHaveBeenCalledExactlyOnceWith(user.token);
+    expect(jwtTokenService.isTokenExpired()).toBe(false);
+  });
+
+  it('starts unauthenticated without initializing a JWT token when no user is stored', () => {
+    const setToken = vi.spyOn(jwtTokenService, 'setToken');
+
+    initializeService();
+
+    expect(service.currentUser()).toBeNull();
+    expect(service.isAuthenticated()).toBe(false);
+    expect(setToken).not.toHaveBeenCalled();
+    expect(jwtTokenService.isTokenExpired()).toBe(false);
+  });
+
+  it('updates and persists the current user photo without mutating the original user', () => {
+    const originalUser: User = {
+      ...createExpiredUser(),
+      photoUrl: 'https://photos.example.test/old.png',
+      photoMimeType: 'image/png',
+      photoSize: 128,
+      photoUpdatedAt: '2026-01-01T00:00:00Z',
+    };
+    const originalUserSnapshot = { ...originalUser };
+    initializeService(originalUser);
+    const originalCurrentUser = service.currentUser();
+    const photoUrl = 'https://photos.example.test/new.png';
+    const expectedUser: User = {
+      ...originalUser,
+      photoUrl,
+    };
+
+    service.updateCurrentUserPhoto(photoUrl);
+
+    expect(service.currentUser()).toEqual(expectedUser);
+    expect(service.currentUser()).not.toBe(originalCurrentUser);
+    expect(localStorageManager.getUser()).toEqual(expectedUser);
+    expect(originalUser).toEqual(originalUserSnapshot);
+    expect(originalCurrentUser).toEqual(originalUserSnapshot);
+  });
+
+  it('clears and persists a null photo URL for the current user', () => {
+    const user: User = {
+      ...createExpiredUser(),
+      photoUrl: 'https://photos.example.test/current.png',
+    };
+    initializeService(user);
+    const expectedUser: User = {
+      ...user,
+      photoUrl: null,
+    };
+
+    service.updateCurrentUserPhoto(null);
+
+    expect(service.currentUser()).toEqual(expectedUser);
+    expect(localStorageManager.getUser()).toEqual(expectedUser);
+  });
+
+  it('does not persist a photo update when there is no current user', () => {
+    initializeService();
+    const saveUser = vi.spyOn(localStorageManager, 'saveUser');
+
+    service.updateCurrentUserPhoto('https://photos.example.test/new.png');
+
+    expect(service.currentUser()).toBeNull();
+    expect(service.isAuthenticated()).toBe(false);
+    expect(localStorageManager.getUser()).toBeNull();
+    expect(saveUser).not.toHaveBeenCalled();
+  });
+
   it('authenticates and persists the user after a successful password login', () => {
     initializeService();
     const accessToken = createAccessToken('4102444800');
