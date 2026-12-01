@@ -23,16 +23,21 @@ interface LoginResponse {
   };
 }
 
+interface RefreshResponse {
+  token: string;
+  refreshToken: string;
+}
+
 interface PersistedLoginUser extends User {
   usedSpace: number;
   quota: number;
 }
 
-function createAccessToken(expiration: string): string {
+function createAccessToken(expiration: string, role = 'User'): string {
   return `header.${btoa(
     JSON.stringify({
       nameid: '42',
-      role: 'User',
+      role,
       exp: expiration,
     }),
   )}.signature`;
@@ -189,6 +194,43 @@ describe('AuthenticationService', () => {
     expect(localStorageManager.getUser()).toBeNull();
     expect(setTokenAndUpdateUserInfo).not.toHaveBeenCalled();
     expect(setToken).not.toHaveBeenCalled();
+  });
+
+  it('updates and persists the current user after a successful token refresh', () => {
+    const user = createExpiredUser();
+    initializeService(user);
+    const refreshedToken = createAccessToken('4102444800', 'Administrator');
+    const response: RefreshResponse = {
+      token: refreshedToken,
+      refreshToken: 'rotated-refresh-token',
+    };
+    const expectedUser: User = {
+      ...user,
+      token: refreshedToken,
+      roles: ['Administrator'],
+    };
+
+    expect(service.currentUser()).toEqual(user);
+    expect(jwtTokenService.isTokenExpired()).toBe(true);
+
+    let returnedToken: string | undefined;
+    service.refreshToken().subscribe((token) => {
+      returnedToken = token;
+    });
+
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/Refresh`,
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual({ token: user.token });
+    expect(request.request.withCredentials).toBe(true);
+    request.flush(response);
+
+    expect(returnedToken).toBe(refreshedToken);
+    expect(service.currentUser()).toEqual(expectedUser);
+    expect(service.isAuthenticated()).toBe(true);
+    expect(localStorageManager.getUser()).toEqual(expectedUser);
+    expect(jwtTokenService.isTokenExpired()).toBe(false);
   });
 
   it('clears persisted and JWT state after a successful logout', () => {
