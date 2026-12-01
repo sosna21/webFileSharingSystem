@@ -28,6 +28,10 @@ interface RefreshResponse {
   refreshToken: string;
 }
 
+interface RegistrationResponse {
+  userId: number;
+}
+
 interface PersistedLoginUser extends User {
   usedSpace: number;
   quota: number;
@@ -188,6 +192,210 @@ describe('AuthenticationService', () => {
       status: 400,
       statusText: 'Bad Request',
       error: { message: 'Invalid username or password' },
+    });
+    expect(service.currentUser()).toBeNull();
+    expect(service.isAuthenticated()).toBe(false);
+    expect(localStorageManager.getUser()).toBeNull();
+    expect(setTokenAndUpdateUserInfo).not.toHaveBeenCalled();
+    expect(setToken).not.toHaveBeenCalled();
+  });
+
+  it('registers with the supplied details without changing authentication state', () => {
+    const user = createExpiredUser();
+    initializeService(user);
+    const registerRequest = {
+      username: 'grace',
+      password: 'secure-password',
+      email: 'grace@example.test',
+    };
+    const response: RegistrationResponse = { userId: 84 };
+    let returnedResponse: RegistrationResponse | undefined;
+
+    service.register(registerRequest).subscribe((result) => {
+      returnedResponse = result;
+    });
+
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/Register`,
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual(registerRequest);
+    expect(request.request.withCredentials).toBe(false);
+    request.flush(response);
+
+    expect(returnedResponse).toEqual(response);
+    expect(service.currentUser()).toEqual(user);
+    expect(service.isAuthenticated()).toBe(true);
+    expect(localStorageManager.getUser()).toEqual(user);
+    expect(jwtTokenService.isTokenExpired()).toBe(true);
+  });
+
+  it('sends an empty registration email as null and mutates the request object', () => {
+    initializeService();
+    const registerRequest = {
+      username: 'grace',
+      password: 'secure-password',
+      email: '',
+    };
+
+    service.register(registerRequest).subscribe();
+
+    expect(registerRequest.email).toBeNull();
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/Register`,
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual({
+      username: 'grace',
+      password: 'secure-password',
+      email: null,
+    });
+    expect(request.request.withCredentials).toBe(false);
+    request.flush({ userId: 85 } satisfies RegistrationResponse);
+  });
+
+  it('propagates a registration HTTP failure without changing authentication state', () => {
+    const user = createExpiredUser();
+    initializeService(user);
+    const registrationError = vi.fn<(error: unknown) => void>();
+
+    service
+      .register({
+        username: 'grace',
+        password: 'secure-password',
+        email: null,
+      })
+      .subscribe({ error: registrationError });
+
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/Register`,
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual({
+      username: 'grace',
+      password: 'secure-password',
+      email: null,
+    });
+    expect(request.request.withCredentials).toBe(false);
+    request.flush(
+      { message: 'Registration failed' },
+      { status: 400, statusText: 'Bad Request' },
+    );
+
+    expect(registrationError).toHaveBeenCalledExactlyOnceWith(
+      expect.any(HttpErrorResponse),
+    );
+    const [error] = registrationError.mock.calls[0];
+    expect(error).toBeInstanceOf(HttpErrorResponse);
+    expect(error).toMatchObject({
+      status: 400,
+      statusText: 'Bad Request',
+      error: { message: 'Registration failed' },
+    });
+    expect(service.currentUser()).toEqual(user);
+    expect(service.isAuthenticated()).toBe(true);
+    expect(localStorageManager.getUser()).toEqual(user);
+    expect(jwtTokenService.isTokenExpired()).toBe(true);
+  });
+
+  it('authenticates and persists the user after a successful Google login', () => {
+    initializeService();
+    const credential = 'representative-google-credential';
+    const accessToken = createAccessToken(
+      '4102444800',
+      'GoogleAuthenticated',
+    );
+    const response: LoginResponse = {
+      user: {
+        id: 42,
+        userName: 'ada',
+        emailAddress: 'ada@example.test',
+        usedSpace: 120,
+        quota: 1000,
+        photoUrl: null,
+        photoMimeType: null,
+        photoSize: null,
+        photoUpdatedAt: null,
+      },
+      tokens: {
+        token: accessToken,
+        refreshToken: 'google-refresh-token',
+      },
+    };
+    const expectedUser: PersistedLoginUser = {
+      ...response.user,
+      token: accessToken,
+      roles: ['GoogleAuthenticated'],
+    };
+    const setTokenAndUpdateUserInfo = vi.spyOn(
+      jwtTokenService,
+      'setTokenAndUpdateUserInfo',
+    );
+    let returnedUser: User | undefined;
+
+    service.loginWithGoogle(credential).subscribe((user) => {
+      returnedUser = user;
+    });
+
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/LoginWithGoogle`,
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toBe(JSON.stringify(credential));
+    expect(request.request.headers.get('Content-Type')).toBe(
+      'application/json',
+    );
+    expect(request.request.withCredentials).toBe(true);
+    request.flush(response);
+
+    expect(returnedUser).toEqual(expectedUser);
+    expect(service.currentUser()).toEqual(expectedUser);
+    expect(service.isAuthenticated()).toBe(true);
+    expect(setTokenAndUpdateUserInfo).toHaveBeenCalledExactlyOnceWith(
+      expectedUser,
+    );
+    expect(jwtTokenService.isTokenExpired()).toBe(false);
+    expect(localStorageManager.getUser()).toEqual(expectedUser);
+  });
+
+  it('propagates a Google login HTTP failure without setting or persisting a user', () => {
+    initializeService();
+    const setTokenAndUpdateUserInfo = vi.spyOn(
+      jwtTokenService,
+      'setTokenAndUpdateUserInfo',
+    );
+    const setToken = vi.spyOn(jwtTokenService, 'setToken');
+    const loginError = vi.fn<(error: unknown) => void>();
+
+    service
+      .loginWithGoogle('invalid-google-credential')
+      .subscribe({ error: loginError });
+
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Auth/LoginWithGoogle`,
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toBe(
+      JSON.stringify('invalid-google-credential'),
+    );
+    expect(request.request.headers.get('Content-Type')).toBe(
+      'application/json',
+    );
+    expect(request.request.withCredentials).toBe(true);
+    request.flush(
+      { message: 'Google login failed' },
+      { status: 401, statusText: 'Unauthorized' },
+    );
+
+    expect(loginError).toHaveBeenCalledExactlyOnceWith(
+      expect.any(HttpErrorResponse),
+    );
+    const [error] = loginError.mock.calls[0];
+    expect(error).toBeInstanceOf(HttpErrorResponse);
+    expect(error).toMatchObject({
+      status: 401,
+      statusText: 'Unauthorized',
+      error: { message: 'Google login failed' },
     });
     expect(service.currentUser()).toBeNull();
     expect(service.isAuthenticated()).toBe(false);
