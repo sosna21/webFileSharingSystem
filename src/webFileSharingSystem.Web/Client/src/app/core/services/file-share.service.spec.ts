@@ -529,6 +529,69 @@ describe('FileShareService', () => {
     );
   });
 
+  it('reports every deletion failure without invoking callbacks or success feedback', async () => {
+    const shares: Share[] = [
+      {
+        shareId: 74,
+        sharedWithUserName: 'first-failure@example.test',
+        accessMode: ShareAccessMode.ReadOnly,
+        validUntil: null,
+      },
+      {
+        shareId: 75,
+        sharedWithUserName: 'second-failure@example.test',
+        accessMode: ShareAccessMode.ReadWrite,
+        validUntil: null,
+      },
+    ];
+    const onSuccess = vi.fn<(share: Share) => void>();
+    confirmationResult = Promise.resolve(true);
+
+    const resultPromise = service.deleteSharesWithFeedback(shares, onSuccess);
+
+    await expect(resultPromise).resolves.toBe(true);
+    expect(confirmChoice).toHaveBeenCalledExactlyOnceWith(
+      {
+        title: 'Confirm Share Cancellation',
+        message: 'Are you sure you want to cancel these shares?',
+        confirmText: 'Cancel Share(s)',
+        cancelText: 'Cancel',
+        showPermanentWarning: true,
+      },
+      true,
+    );
+    const deleteRequests = shares.map((share) => {
+      const request = httpTesting.expectOne(`${sharesUrl}/${share.shareId}`);
+      expect(request.request.method).toBe('DELETE');
+      return request;
+    });
+
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+
+    deleteRequests.forEach((request, index) => {
+      request.flush(`Deletion ${index + 1} denied`, {
+        status: 403,
+        statusText: 'Forbidden',
+      });
+    });
+
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledTimes(shares.length);
+    shares.forEach((_, index) => {
+      expect(showToast).toHaveBeenCalledWith(
+        'Share cancellation',
+        `Deletion ${index + 1} denied`,
+        MessageSeverity.error,
+      );
+    });
+    expect(showToast).not.toHaveBeenCalledWith(
+      'Share Cancellation',
+      expect.any(String),
+      MessageSeverity.success,
+    );
+  });
+
   it('does not start sharing when the share modal is canceled', async () => {
     const file = createAppFile(81, 'canceled-share.txt');
 
@@ -811,6 +874,84 @@ describe('FileShareService', () => {
       MessageSeverity.success,
     );
     expect(showToast).toHaveBeenCalledTimes(failureMessages.size + 1);
+
+    files.forEach((file) => {
+      expect(loadingFileIds.has(file.id)).toBe(false);
+      expect(
+        setLoading.mock.calls.filter(
+          ([fileId, loading]) => fileId === file.id && !loading,
+        ),
+      ).toHaveLength(recipients.length);
+    });
+  });
+
+  it('clears loading and reports errors when every share request fails', async () => {
+    const files = [
+      createAppFile(96, 'first-failed-file.txt'),
+      createAppFile(97, 'second-failed-file.txt'),
+    ];
+    const recipients: AddShareRequest[] = [
+      {
+        UserNameToShareWith: 'first-recipient@example.test',
+        AccessMode: ShareAccessMode.ReadOnly,
+      },
+      {
+        UserNameToShareWith: 'second-recipient@example.test',
+        AccessMode: ShareAccessMode.ReadWrite,
+      },
+    ];
+    const combinations = files.flatMap((file) =>
+      recipients.map((shareRequest) => ({ file, shareRequest })),
+    );
+    const failureMessages = combinations.map(
+      (_, index) => `Share request ${index + 1} denied`,
+    );
+    shareModalResult = Promise.resolve(recipients);
+
+    const resultPromise = service.shareFilesWithFeedback(files);
+    await expect(resultPromise).resolves.toBeUndefined();
+
+    expect(loadingFileIds).toEqual(new Set(files.map((file) => file.id)));
+    const posts = httpTesting.match((request) => request.method === 'POST');
+    expect(posts).toHaveLength(combinations.length);
+    posts.forEach((post, index) => {
+      const combination = combinations[index];
+      if (!combination) {
+        throw new Error('Expected each POST to map to a file-recipient pair');
+      }
+      expect(post.request.url).toBe(`${sharesUrl}/${combination.file.id}`);
+      expect(post.request.body).toEqual(combination.shareRequest);
+    });
+
+    posts.forEach((post, index) => {
+      const failureMessage = failureMessages[index];
+      if (!failureMessage) {
+        throw new Error('Expected a failure message for each POST request');
+      }
+      post.flush(failureMessage, {
+        status: 403,
+        statusText: 'Forbidden',
+      });
+    });
+
+    expect(updateUserFile).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledTimes(combinations.length);
+    combinations.forEach((combination, index) => {
+      const failureMessage = failureMessages[index];
+      if (!failureMessage) {
+        throw new Error('Expected a failure message for each combination');
+      }
+      expect(showToast).toHaveBeenCalledWith(
+        `Failed to share file: "${combination.file.fileName}"`,
+        failureMessage,
+        MessageSeverity.error,
+      );
+    });
+    expect(showToast).not.toHaveBeenCalledWith(
+      'File Share',
+      expect.any(String),
+      MessageSeverity.success,
+    );
 
     files.forEach((file) => {
       expect(loadingFileIds.has(file.id)).toBe(false);
