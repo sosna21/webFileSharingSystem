@@ -985,4 +985,117 @@ describe('FileUploadService', () => {
     expect(completeUploadFile).toHaveBeenCalledExactlyOnceWith(activeFileId);
     expect(userFiles()).toHaveLength(2);
   });
+
+  it('characterizes current behavior when cancellation occurs during completion', () => {
+    const file = createFile(8, 'cancel-during-completion.txt');
+    const appFile = createAppFile(
+      701,
+      file,
+      currentParentId,
+      createPartialFileInfo(701, file.size, file.size, 1, file.size),
+    );
+    let uploadCompleted = false;
+    uploadSubscriptions.push(
+      service.upload(file, currentParentId).subscribe({
+        complete: () => {
+          uploadCompleted = true;
+        },
+      }),
+    );
+
+    httpTesting.expectOne(`${uploadUrl}/Start`).flush(appFile);
+    expectChunkRequest(appFile.id, 0, file.size).flush(null);
+
+    const completeRequest = httpTesting.expectOne(
+      `${uploadUrl}/${appFile.id}/Complete`,
+    );
+    expect(completeRequest.request.method).toBe('PUT');
+    expect(uploadCompleted).toBe(false);
+    expect(completeUploadFile).not.toHaveBeenCalled();
+
+    const fileViewUpdateCount = updateFileUploadProgress.mock.calls.length;
+    expect(updateCurrentUserUsedSpace).toHaveBeenCalledExactlyOnceWith(
+      file.size,
+    );
+
+    service.cancel(appFile.id);
+
+    expect(completeRequest.cancelled).toBe(false);
+    expect(service.uploadProgresses()[appFile.id]).toBeUndefined();
+    expect(service.activeUploads()).toEqual([]);
+    expect(updateFileUploadProgress).toHaveBeenCalledTimes(
+      fileViewUpdateCount,
+    );
+    expect(completeUploadFile).not.toHaveBeenCalled();
+    expect(userFiles()[0].fileStatus).toBe(FileStatus.Incomplete);
+    expect(updateCurrentUserUsedSpace).toHaveBeenCalledExactlyOnceWith(
+      file.size,
+    );
+    expect(refreshStorage).not.toHaveBeenCalled();
+
+    completeRequest.flush({});
+
+    expect(uploadCompleted).toBe(true);
+    expect(completeUploadFile).toHaveBeenCalledExactlyOnceWith(appFile.id);
+    expect(updateFileUploadProgress).toHaveBeenCalledWith({
+      status: UploadStatus.Completed,
+      parentId: currentParentId,
+      fileId: appFile.id,
+      progress: 1,
+    });
+    expect(service.uploadProgresses()[appFile.id]).toEqual({
+      status: UploadStatus.Completed,
+      parentId: currentParentId,
+      fileId: appFile.id,
+      progress: 1,
+    });
+    expect(service.activeUploads()).toEqual([]);
+    expect(userFiles()[0].fileStatus).toBe(FileStatus.Completed);
+  });
+
+  it('leaves completed upload state unchanged when cancel is called afterward', () => {
+    const file = createFile(5, 'cancel-after-completion.txt');
+    const appFile = createAppFile(
+      702,
+      file,
+      currentParentId,
+      createPartialFileInfo(702, file.size, file.size, 1, file.size),
+    );
+    uploadSubscriptions.push(service.upload(file, currentParentId).subscribe());
+
+    httpTesting.expectOne(`${uploadUrl}/Start`).flush(appFile);
+    expectChunkRequest(appFile.id, 0, file.size).flush(null);
+    httpTesting
+      .expectOne(`${uploadUrl}/${appFile.id}/Complete`)
+      .flush({});
+
+    const completedProgress = service.uploadProgresses()[appFile.id];
+    expect(completedProgress).toEqual({
+      status: UploadStatus.Completed,
+      parentId: currentParentId,
+      fileId: appFile.id,
+      progress: 1,
+    });
+    expect(service.activeUploads()).toEqual([]);
+    expect(userFiles()[0].fileStatus).toBe(FileStatus.Completed);
+
+    const fileViewUpdateCount = updateFileUploadProgress.mock.calls.length;
+    const completeCallCount = completeUploadFile.mock.calls.length;
+    const fileAddCallCount = addUserFileIfNotExists.mock.calls.length;
+    const quotaUpdateCount = updateCurrentUserUsedSpace.mock.calls.length;
+
+    service.cancel(appFile.id);
+
+    expect(service.uploadProgresses()[appFile.id]).toEqual(completedProgress);
+    expect(service.activeUploads()).toEqual([]);
+    expect(userFiles()[0].fileStatus).toBe(FileStatus.Completed);
+    expect(updateFileUploadProgress).toHaveBeenCalledTimes(
+      fileViewUpdateCount,
+    );
+    expect(completeUploadFile).toHaveBeenCalledTimes(completeCallCount);
+    expect(addUserFileIfNotExists).toHaveBeenCalledTimes(fileAddCallCount);
+    expect(updateCurrentUserUsedSpace).toHaveBeenCalledTimes(quotaUpdateCount);
+    expect(refreshStorage).not.toHaveBeenCalled();
+    httpTesting.expectNone(() => true);
+  });
 });
