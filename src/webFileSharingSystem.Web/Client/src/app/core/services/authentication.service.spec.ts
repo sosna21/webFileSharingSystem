@@ -37,7 +37,7 @@ interface PersistedLoginUser extends User {
   quota: number;
 }
 
-function createAccessToken(expiration: string, role = 'User'): string {
+function createAccessToken(expiration: number, role = 'User'): string {
   return `header.${btoa(
     JSON.stringify({
       nameid: '42',
@@ -52,7 +52,7 @@ function createExpiredUser(): User {
     id: 42,
     userName: 'ada',
     emailAddress: 'ada@example.test',
-    token: createAccessToken('1'),
+    token: createAccessToken(1),
     roles: ['User'],
     photoUrl: null,
     photoMimeType: null,
@@ -107,7 +107,7 @@ describe('AuthenticationService', () => {
   it('initializes authentication state and JWT claims from the persisted user', () => {
     const user: User = {
       ...createExpiredUser(),
-      token: createAccessToken('4102444800'),
+      token: createAccessToken(4102444800),
     };
     const setToken = vi.spyOn(jwtTokenService, 'setToken');
 
@@ -187,7 +187,7 @@ describe('AuthenticationService', () => {
 
   it('authenticates and persists the user after a successful password login', () => {
     initializeService();
-    const accessToken = createAccessToken('4102444800');
+    const accessToken = createAccessToken(4102444800);
     const response: LoginResponse = {
       user: {
         id: 42,
@@ -383,7 +383,7 @@ describe('AuthenticationService', () => {
     initializeService();
     const credential = 'representative-google-credential';
     const accessToken = createAccessToken(
-      '4102444800',
+      4102444800,
       'GoogleAuthenticated',
     );
     const response: LoginResponse = {
@@ -488,7 +488,7 @@ describe('AuthenticationService', () => {
   it('updates and persists the current user after a successful token refresh', () => {
     const user = createExpiredUser();
     initializeService(user);
-    const refreshedToken = createAccessToken('4102444800', 'Administrator');
+    const refreshedToken = createAccessToken(4102444800, 'Administrator');
     const response: RefreshResponse = {
       token: refreshedToken,
       refreshToken: 'rotated-refresh-token',
