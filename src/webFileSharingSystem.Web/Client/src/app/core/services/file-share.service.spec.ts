@@ -280,6 +280,31 @@ describe('FileShareService', () => {
     expect(showToast).not.toHaveBeenCalled();
   });
 
+  it('keeps the parent modal open when editing a share with nested modal behavior', async () => {
+    const shareToEdit: Share = {
+      shareId: 45,
+      sharedWithUserName: 'nested-editor@example.test',
+      accessMode: ShareAccessMode.ReadOnly,
+      validUntil: null,
+    };
+    const file = createAppFile(23, 'nested-edit.txt');
+
+    await expect(
+      service.editFileShareWithFeedback(shareToEdit, file, false),
+    ).resolves.toBeUndefined();
+
+    expect(editFileShareModal).toHaveBeenCalledExactlyOnceWith(
+      {
+        title: `Edit Share for '${file.fileName}'`,
+        shareToModify: shareToEdit,
+      },
+      false,
+      expect.anything(),
+    );
+    httpTesting.expectNone(`${sharesUrl}/${shareToEdit.shareId}`);
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
   it('updates a share and shows success feedback', async () => {
     const shareToEdit: Share = {
       shareId: 42,
@@ -410,6 +435,36 @@ describe('FileShareService', () => {
         showPermanentWarning: true,
       },
       true,
+    );
+    expect(showToast).not.toHaveBeenCalled();
+    httpTesting.expectNone((request) => request.method === 'DELETE');
+  });
+
+  it('keeps the parent modal open when confirming deletion with nested modal behavior', async () => {
+    const share: Share = {
+      shareId: 52,
+      sharedWithUserName: 'nested-delete@example.test',
+      accessMode: ShareAccessMode.ReadOnly,
+      validUntil: null,
+    };
+
+    const result = await service.deleteSharesWithFeedback(
+      [share],
+      undefined,
+      false,
+    );
+
+    expect(result).toBe(false);
+    expect(confirmChoice).toHaveBeenCalledExactlyOnceWith(
+      {
+        title: 'Confirm Share Cancellation',
+        message:
+          "Are you sure you want to cancel share to user 'nested-delete@example.test'",
+        confirmText: 'Cancel Share(s)',
+        cancelText: 'Cancel',
+        showPermanentWarning: true,
+      },
+      false,
     );
     expect(showToast).not.toHaveBeenCalled();
     httpTesting.expectNone((request) => request.method === 'DELETE');
@@ -606,6 +661,28 @@ describe('FileShareService', () => {
       expect.anything(),
     );
     expect(result).toBeUndefined();
+    expect(setLoading).not.toHaveBeenCalled();
+    expect(loadingFileIds).toEqual(new Set<number>());
+    expect(updateUserFile).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+    httpTesting.expectNone((request) => request.method === 'POST');
+  });
+
+  it('does nothing when the share modal returns no recipients', async () => {
+    const file = createAppFile(80, 'no-recipients.txt');
+    shareModalResult = Promise.resolve([]);
+
+    const result = await service.shareFilesWithFeedback([file]);
+
+    expect(result).toBeUndefined();
+    expect(addFileShareModal).toHaveBeenCalledExactlyOnceWith(
+      {
+        title: `Share '${file.fileName}'`,
+        filesToShare: [file],
+      },
+      true,
+      expect.anything(),
+    );
     expect(setLoading).not.toHaveBeenCalled();
     expect(loadingFileIds).toEqual(new Set<number>());
     expect(updateUserFile).not.toHaveBeenCalled();
