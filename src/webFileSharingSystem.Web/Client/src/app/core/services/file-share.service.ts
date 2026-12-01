@@ -173,7 +173,6 @@ export class FileShareService {
             currentFile.isShared,
           ),
         });
-        this.fileOperations.setLoading(item.file.id, false);
       },
       onError: (item, err) => {
         const errorMessage =
@@ -188,8 +187,9 @@ export class FileShareService {
           errorMessage,
           MessageSeverity.error,
         );
-        this.fileOperations.setLoading(item.file.id, false);
       },
+      afterComplete: (item) =>
+        this.fileOperations.setLoading(item.file.id, false),
       toast: (title, msg, severity) => this.toast.show(title, msg, severity),
       successMessage: (count, updated) => {
         if (count === 1) {
