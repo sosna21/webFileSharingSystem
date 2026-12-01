@@ -11,12 +11,15 @@ import {
   finalize,
   of,
   EMPTY,
-  shareReplay,
-  last,
+  defer,
+  endWith,
+  ignoreElements,
   mergeMap,
   toArray,
   switchMap,
   Observable,
+  Subject,
+  takeUntil,
 } from 'rxjs';
 import { PartialFileInfo } from '../models/partial-file-info.model';
 import { ToastService } from './toast.service';
@@ -32,6 +35,26 @@ import { BaseFile } from '../models/base-file.model';
 import { SharedFile } from '../models/shared-file.model';
 import { StorageService } from './storage.service';
 
+type UploadStage =
+  | 'Starting'
+  | 'Uploading'
+  | 'Pausing'
+  | 'Paused'
+  | 'Completing'
+  | 'Completed'
+  | 'Canceled'
+  | 'Failed';
+
+interface UploadState {
+  stage: UploadStage;
+  fileId?: number;
+  parentId: number | null;
+  file?: File;
+  partial?: PartialFileInfo;
+  generation: number;
+  cancel$: Subject<void>;
+}
+
 @Injectable()
 export class FileUploadService {
   private readonly numberOfConcurrentFileUploads = 4;
@@ -41,14 +64,7 @@ export class FileUploadService {
   private readonly toast = inject(ToastService);
   private readonly fileView = inject(FileViewService);
 
-  private readonly uploadingFiles: Record<
-    number,
-    { sub: any; isStopped: boolean; chunkSubs?: any[] }
-  > = {};
-  private readonly filesInfo: Record<
-    number,
-    { partial: PartialFileInfo; file: File }
-  > = {};
+  private readonly uploads = new Map<number, UploadState>();
   public readonly uploadProgresses = signal<Record<number, UploadProgressInfo>>(
     {},
   );
@@ -184,125 +200,85 @@ export class FileUploadService {
   }
 
   public upload(file: File, parentId: number | null) {
-    return this.startFileUpload(file, parentId).pipe(
-      concatMap((appFile) => {
-        if (file.size === 0) return EMPTY;
-        const partial = appFile.partialFileInfo!;
+    return defer(() => {
+      const state: UploadState = {
+        stage: 'Starting',
+        parentId,
+        file,
+        generation: 0,
+        cancel$: new Subject<void>(),
+      };
+      let failed = false;
 
-        // Only update used space for new uploads, and not for "Shared with me" folder
-        if (this.fileView.mode() !== 'GetSharedWithMe')
-          this.storage.updateCurrentUserUsedSpace(file.size);
+      return this.startFileUpload(file, parentId).pipe(
+        concatMap((appFile) => {
+          if (state.stage === 'Canceled' || file.size === 0) return EMPTY;
 
-        this.filesInfo[partial.fileId] = { partial, file };
+          const partial = appFile.partialFileInfo!;
+          state.fileId = partial.fileId;
+          state.partial = partial;
+          state.stage = 'Uploading';
+          state.generation++;
+          this.uploads.set(partial.fileId, state);
 
-        this.updateProgress({
-          status: UploadStatus.Started,
-          parentId,
-          fileId: partial.fileId,
-          progress: 0,
-        });
+          if (this.fileView.mode() !== 'GetSharedWithMe') {
+            this.storage.updateCurrentUserUsedSpace(file.size);
+          }
 
-        if (parentId === this.fileView.parentId()) {
-          this.addUploadedFile(appFile);
-        }
+          this.updateStateProgress(state, {
+            status: UploadStatus.Started,
+            parentId,
+            fileId: partial.fileId,
+            progress: 0,
+          });
 
-        const upload$ = this.sendFile(file, partial, (progress) => {
-          progress.parentId = parentId;
-          this.updateProgress(progress);
-        }).pipe(
-          last(),
-          concatMap(() => {
-            return this.completeFileUpload(partial.fileId);
-          }),
-          tap(() => {
-            this.updateProgress({
-              status: UploadStatus.Completed,
-              parentId,
-              fileId: partial.fileId,
-              progress: 1,
-            });
-            delete this.filesInfo[partial.fileId];
-            delete this.uploadingFiles[partial.fileId];
-          }),
-          catchError((err) => {
-            // handle user-initiated stop
-            if (err?.message === 'UploadStopped') {
-              // do not show failure toast
-              return EMPTY;
-            }
+          if (parentId === this.fileView.parentId()) {
+            this.addUploadedFile(appFile);
+          }
 
-            this.toast.show(
-              $localize`Upload error`,
-              $localize`"${file.name}" failed`,
-              MessageSeverity.error,
-            );
-            console.error(err);
-            return throwError(() => err);
-          }),
-        );
-
-        const shared$ = upload$.pipe(
-          shareReplay({ bufferSize: 1, refCount: true }),
-        );
-
-        // ensure an uploadingFiles entry exists BEFORE we subscribe so pause() can set isStopped immediately
-        const existingEntry = this.uploadingFiles[partial.fileId];
-        this.uploadingFiles[partial.fileId] = {
-          sub: null,
-          isStopped: existingEntry?.isStopped ?? false,
-          chunkSubs: existingEntry?.chunkSubs ?? [],
-        };
-
-        const sub = shared$.subscribe({
-          next: () => {
-            /* leave empty; tap updates progress */
-          },
-          error: (e) => console.error('Upload observable error', e),
-        });
-
-        this.uploadingFiles[partial.fileId].sub = sub;
-
-        return shared$;
-      }),
-    );
+          return this.uploadChunksAndComplete(
+            state,
+            file,
+            partial,
+            this.createChunks(partial),
+            state.generation,
+          ).pipe(
+            catchError((err: unknown) => {
+              failed = true;
+              if (state.stage !== 'Canceled') state.stage = 'Failed';
+              this.toast.show(
+                $localize`Upload error`,
+                $localize`"${file.name}" failed`,
+                MessageSeverity.error,
+              );
+              console.error(err);
+              return throwError(() => err);
+            }),
+          );
+        }),
+        takeUntil(state.cancel$),
+        finalize(() => this.finalizeUploadState(state, failed)),
+      );
+    });
   }
 
   public pause(fileId: number) {
-    const entry =
-      this.uploadingFiles[fileId] ??
-      (this.uploadingFiles[fileId] = { sub: null, isStopped: false });
-    entry.isStopped = true;
-
+    const state = this.uploads.get(fileId);
+    if (!state || state.stage !== 'Uploading') return;
+    state.stage = 'Pausing';
     const prev = this.uploadProgresses()[fileId];
-    const progress = {
+    this.updateStateProgress(state, {
       status: UploadStatus.Stopping,
       parentId: prev?.parentId ?? null,
       fileId,
       progress: prev?.progress ?? null,
-    };
-    this.updateProgress(progress);
-    //Rest is handled by main upload pipeline
-    //In sendFileChunks, when isStopped is detected, no new chunks are started
+    });
   }
 
   public cancel(fileId: number) {
-    const uploadInfo = this.uploadingFiles[fileId];
-    if (uploadInfo) {
-      // unsubscribe main upload subscription
-      uploadInfo.sub?.unsubscribe();
-      // abort any in-flight chunk HTTP requests
-      if (uploadInfo.chunkSubs?.length) {
-        uploadInfo.chunkSubs.forEach((s) => {
-          try {
-            s.unsubscribe();
-          } catch {
-            /* ignore */
-          }
-        });
-      }
-      delete this.uploadingFiles[fileId];
-      this.removeProgress(fileId);
-    }
+    const state = this.uploads.get(fileId);
+    if (!state || state.stage === 'Completed') return;
+    this.cancelUpload(state);
   }
 
   private selectUserFile(): Promise<File> {
@@ -340,121 +316,116 @@ export class FileUploadService {
 
   public async resume(file: BaseFile, parentId: number | null = null) {
     const fileId = file.id;
-    let fileInfo = this.filesInfo[fileId];
-    if (!fileInfo) {
-      try {
-        const selectedFile = await this.selectUserFile();
+    let state = this.uploads.get(fileId);
+    if (state && state.stage !== 'Paused' && state.stage !== 'Failed') return;
+    if (!state) {
+      state = {
+        stage: 'Paused',
+        fileId,
+        parentId,
+        partial: file.partialFileInfo ?? undefined,
+        generation: 0,
+        cancel$: new Subject<void>(),
+      };
+      this.uploads.set(fileId, state);
+    }
 
-        fileInfo = {
-          partial: file.partialFileInfo!,
-          file: selectedFile,
-        };
+    const generation = ++state.generation;
+    state.stage = 'Starting';
+    state.parentId = parentId;
+    state.cancel$ = new Subject<void>();
+
+    let uploadFile = state.file;
+    const partial = state.partial ?? file.partialFileInfo ?? undefined;
+    if (!uploadFile) {
+      try {
+        uploadFile = await this.selectUserFile();
+        if (!this.isCurrentUpload(state, generation)) return;
 
         if (
-          file.fileName !== fileInfo.file.name ||
-          file.size !== fileInfo.file.size ||
-          file.mimeType !== fileInfo.file.type
+          file.fileName !== uploadFile.name ||
+          file.size !== uploadFile.size ||
+          file.mimeType !== uploadFile.type
         ) {
           this.toast.show(
             $localize`File mismatch`,
             $localize`The selected file does not match the original file for resuming upload.`,
             MessageSeverity.error,
           );
+          this.removeUploadState(state);
           return;
         }
-
-        this.filesInfo[fileId] = fileInfo;
       } catch (err) {
-        this.toast.show(
-          $localize`Cancellation`,
-          $localize`File selection cancelled`,
-          MessageSeverity.info,
-        );
+        if (this.isCurrentUpload(state, generation)) {
+          this.toast.show(
+            $localize`Cancellation`,
+            $localize`File selection cancelled`,
+            MessageSeverity.info,
+          );
+          this.removeUploadState(state);
+        }
         return;
       }
     }
 
-    this.filesInfo[fileId] = fileInfo;
+    if (!this.isCurrentUpload(state, generation) || !uploadFile || !partial) {
+      if (this.isCurrentUpload(state, generation)) {
+        this.removeUploadState(state);
+      }
+      return;
+    }
+
+    state.file = uploadFile;
+    state.partial = partial;
+    let failed = false;
     this.getMissingChunks(fileId)
       .pipe(
         concatMap((missing) => {
-          this.updateProgress({
+          if (!this.isCurrentUpload(state, generation)) return EMPTY;
+          state.stage = 'Uploading';
+          this.updateStateProgress(state, {
             status: UploadStatus.Resumed,
             parentId,
             fileId,
             progress: file.uploadProgress,
           });
 
-          const chunks = new Map<number, number[]>();
+          const chunks = new Map<number, [number, number, number]>();
           missing.forEach((x) => {
-            const start = fileInfo.partial.chunkSize * x;
+            const start = partial.chunkSize * x;
             const end =
               start +
-              (x === fileInfo.partial.numberOfChunks - 1
-                ? fileInfo.partial.lastChunkSize
-                : fileInfo.partial.chunkSize);
+              (x === partial.numberOfChunks - 1
+                ? partial.lastChunkSize
+                : partial.chunkSize);
             chunks.set(x, [start, end, 0]);
           });
 
-          const upload$ = this.sendFileChunks(
-            fileInfo.file,
+          return this.uploadChunksAndComplete(
+            state,
+            uploadFile,
+            partial,
             chunks,
-            fileInfo.partial,
-            (progress) => {
-              progress.parentId = parentId;
-              this.updateProgress(progress);
-            },
-          ).pipe(
-            last(),
-            concatMap(() => this.completeFileUpload(fileInfo.partial.fileId)),
-            tap(() => {
-              this.updateProgress({
-                status: UploadStatus.Completed,
-                parentId,
-                fileId,
-                progress: 1,
-              });
-              delete this.filesInfo[fileId];
-              delete this.uploadingFiles[fileId];
-            }),
-            catchError((err) => {
-              // handle stop
-              if (err?.message === 'UploadStopped') {
-                return EMPTY;
-              }
-
-              this.toast.show(
-                $localize`Upload error`,
-                $localize`"${fileInfo.file.name}" failed during resume`,
-                MessageSeverity.error,
-              );
-              console.error(err);
-              return throwError(() => err);
-            }),
+            generation,
           );
-
-          const shared$ = upload$.pipe(
-            shareReplay({ bufferSize: 1, refCount: true }),
-          );
-          // create entry before subscribing
-          // ensure isStopped is cleared so resume works
-          const existingResumeEntry = this.uploadingFiles[fileId];
-          this.uploadingFiles[fileId] = {
-            sub: null,
-            isStopped: false,
-            chunkSubs: existingResumeEntry?.chunkSubs ?? [],
-          };
-
-          const sub = shared$.subscribe({
-            next: () => {},
-            error: (e) => console.error('Resume upload error', e),
-          });
-
-          this.uploadingFiles[fileId].sub = sub;
-          return of(null);
         }),
+        catchError((err: unknown) => {
+          failed = true;
+          if (state!.stage !== 'Canceled') state!.stage = 'Failed';
+          this.toast.show(
+            $localize`Upload error`,
+            $localize`"${uploadFile!.name}" failed during resume`,
+            MessageSeverity.error,
+          );
+          console.error(err);
+          return throwError(() => err);
+        }),
+        takeUntil(state.cancel$),
+        finalize(() => this.finalizeUploadState(state!, failed)),
       )
-      .subscribe();
+      .subscribe({
+        error: (err: unknown) => console.error('Resume upload error', err),
+      });
   }
 
   private updateProgress(p: UploadProgressInfo) {
@@ -502,32 +473,50 @@ export class FileUploadService {
     );
   }
 
-  private completeFileUpload(fileId: number) {
+  private completeFileUpload(
+    state: UploadState,
+    generation: number,
+  ): Observable<unknown> {
+    const fileId = state.fileId!;
     return this.http
-      .put(`${environment.apiUrl}/Upload/${fileId}/Complete`, {})
+      .put<unknown>(`${environment.apiUrl}/Upload/${fileId}/Complete`, {})
       .pipe(
         tap({
-          next: () => this.fileView.completeUploadFile(fileId),
+          next: () => {
+            if (
+              this.isCurrentUpload(state, generation) &&
+              state.stage === 'Completing'
+            ) {
+              state.stage = 'Completed';
+              this.fileView.completeUploadFile(fileId);
+            }
+          },
         }),
       );
   }
 
   private sendFileChunks(
     file: File,
-    chunks: Map<number, number[]>,
+    chunks: Map<number, [number, number, number]>,
     partial: PartialFileInfo,
+    state: UploadState,
+    generation: number,
     onProgress: (p: UploadProgressInfo) => void,
   ) {
     const activeChunks = new Set<number>();
 
-    const update = (event: HttpEvent<any>, idx: number) => {
+    const update = (event: HttpEvent<unknown>, idx: number) => {
+      if (!this.isCurrentUpload(state, generation)) return;
+      const chunkProgress = chunks.get(idx);
+      if (!chunkProgress) return;
+
       switch (event.type) {
         case HttpEventType.UploadProgress:
           const percentDone = event.loaded / (event.total ?? 1);
-          chunks.get(idx)![2] = percentDone;
+          chunkProgress[2] = percentDone;
           break;
         case HttpEventType.Response:
-          chunks.get(idx)![2] = 1;
+          chunkProgress[2] = 1;
           activeChunks.delete(idx);
           break;
       }
@@ -539,10 +528,9 @@ export class FileUploadService {
           numberOfAlreadyUploadedChunks) /
         partial.numberOfChunks;
 
-      const uploadEntry = this.uploadingFiles[partial.fileId];
       let status: UploadStatus;
 
-      if (uploadEntry?.isStopped) {
+      if (state.stage === 'Pausing') {
         status =
           activeChunks.size === 0
             ? UploadStatus.Stopped
@@ -555,73 +543,31 @@ export class FileUploadService {
     };
 
     const entries = Array.from(chunks.entries());
-    const chunks$ = from(entries).pipe(
+    return from(entries).pipe(
       mergeMap(([index, [start, end]]) => {
-        const detached$ = new Observable<HttpEvent<any>>((observer) => {
-          const uploadEntry = this.uploadingFiles[partial.fileId];
-          if (uploadEntry?.isStopped) {
-            observer.complete();
-            return () => {};
-          }
-
-          const chunk = file.slice(start, end);
-          activeChunks.add(index);
-          const inner$ = this.sendChunk(chunk, partial.fileId, index).pipe(
-            tap((e) => update(e, index)),
-            retry(4),
-          );
-          const innerSub = inner$.subscribe({
-            next: (v) => observer.next(v),
-            error: (err) => observer.error(err),
-            complete: () => observer.complete(),
-          });
-
-          const uploadInfo = this.uploadingFiles[partial.fileId];
-          if (uploadInfo) {
-            uploadInfo.chunkSubs = uploadInfo.chunkSubs ?? [];
-            uploadInfo.chunkSubs.push(innerSub);
-          }
-
-          // when innerSub ends, remove it from chunkSubs
-          const cleanup = () => {
-            const uploadInfo = this.uploadingFiles[partial.fileId];
-            if (uploadInfo?.chunkSubs) {
-              uploadInfo.chunkSubs = uploadInfo.chunkSubs.filter(
-                (s) => s !== innerSub,
-              );
-            }
-            activeChunks.delete(index);
-          };
-          innerSub.add(cleanup);
-
-          // Dont unsubscribe innerSub when outer unsubscribes
-          // this (keeps in-flight HTTP running)
-          return () => {
-            /* only outer subscription teardown */
-          };
-        });
-
-        return detached$;
-      }, this.numberOfConcurrentChunkUploads),
-    );
-
-    return chunks$.pipe(
-      switchMap(() => {
-        const uploadInfo = this.uploadingFiles[partial.fileId];
-        if (uploadInfo?.isStopped) {
-          return throwError(() => new Error('UploadStopped'));
+        if (
+          !this.isCurrentUpload(state, generation) ||
+          state.stage === 'Pausing'
+        ) {
+          return EMPTY;
         }
-        return of(null);
-      }),
+
+        activeChunks.add(index);
+        return this.sendChunk(
+          file.slice(start, end),
+          partial.fileId,
+          index,
+        ).pipe(
+          tap((event) => update(event, index)),
+          retry(4),
+          finalize(() => activeChunks.delete(index)),
+        );
+      }, this.numberOfConcurrentChunkUploads),
     );
   }
 
-  private sendFile(
-    file: File,
-    partial: PartialFileInfo,
-    onProgress: (p: UploadProgressInfo) => void,
-  ) {
-    const chunks = new Map<number, number[]>();
+  private createChunks(partial: PartialFileInfo) {
+    const chunks = new Map<number, [number, number, number]>();
     for (let i = 0; i < partial.numberOfChunks; i++) {
       const start = partial.chunkSize * i;
       const end =
@@ -631,13 +577,17 @@ export class FileUploadService {
           : partial.chunkSize);
       chunks.set(i, [start, end, 0]);
     }
-    return this.sendFileChunks(file, chunks, partial, onProgress);
+    return chunks;
   }
 
-  private sendChunk(chunk: Blob, fileId: number, index: number) {
+  private sendChunk(
+    chunk: Blob,
+    fileId: number,
+    index: number,
+  ): Observable<HttpEvent<unknown>> {
     const form = new FormData();
     form.append('chunk', chunk);
-    return this.http.put(
+    return this.http.put<unknown>(
       `${environment.apiUrl}/Upload/${fileId}/Chunk/${index}`,
       form,
       {
@@ -645,6 +595,136 @@ export class FileUploadService {
         observe: 'events',
       },
     );
+  }
+
+  private uploadChunksAndComplete(
+    state: UploadState,
+    file: File,
+    partial: PartialFileInfo,
+    chunks: Map<number, [number, number, number]>,
+    generation: number,
+  ): Observable<unknown> {
+    return this.sendFileChunks(
+      file,
+      chunks,
+      partial,
+      state,
+      generation,
+      (progress) => {
+        progress.parentId = state.parentId;
+        this.updateStateProgress(state, progress, generation);
+      },
+    ).pipe(
+      ignoreElements(),
+      endWith(null),
+      concatMap(() => {
+        if (!this.isCurrentUpload(state, generation)) return EMPTY;
+
+        if (state.stage === 'Pausing') {
+          state.stage = 'Paused';
+          const progress = this.uploadProgresses()[partial.fileId];
+          if (progress?.status !== UploadStatus.Stopped) {
+            this.updateStateProgress(
+              state,
+              {
+                status: UploadStatus.Stopped,
+                parentId: state.parentId,
+                fileId: partial.fileId,
+                progress: progress?.progress ?? null,
+              },
+              generation,
+            );
+          }
+          return EMPTY;
+        }
+
+        if (state.stage !== 'Uploading') return EMPTY;
+        state.stage = 'Completing';
+
+        return this.completeFileUpload(state, generation).pipe(
+          tap(() => {
+            if (
+              !this.isCurrentUpload(state, generation) ||
+              state.stage !== 'Completed'
+            ) {
+              return;
+            }
+
+            this.updateStateProgress(
+              state,
+              {
+                status: UploadStatus.Completed,
+                parentId: state.parentId,
+                fileId: partial.fileId,
+                progress: 1,
+              },
+              generation,
+            );
+            this.removeUploadState(state);
+          }),
+        );
+      }),
+    );
+  }
+
+  private updateStateProgress(
+    state: UploadState,
+    progress: UploadProgressInfo,
+    generation = state.generation,
+  ) {
+    if (!this.isCurrentUpload(state, generation)) return;
+    this.updateProgress(progress);
+  }
+
+  private isCurrentUpload(state: UploadState, generation: number) {
+    return (
+      state.stage !== 'Canceled' &&
+      state.generation === generation &&
+      state.fileId !== undefined &&
+      this.uploads.get(state.fileId) === state
+    );
+  }
+
+  private cancelUpload(state: UploadState) {
+    if (state.stage === 'Canceled' || state.stage === 'Completed') return;
+
+    state.stage = 'Canceled';
+    state.generation++;
+    const fileId = state.fileId;
+    if (fileId !== undefined) {
+      if (this.uploads.get(fileId) === state) this.uploads.delete(fileId);
+      this.updateProgress({
+        status: UploadStatus.Stopped,
+        parentId: state.parentId,
+        fileId,
+        progress: null,
+      });
+      this.removeProgress(fileId);
+    }
+    state.file = undefined;
+    state.partial = undefined;
+    state.cancel$.next();
+    state.cancel$.complete();
+  }
+
+  private removeUploadState(state: UploadState) {
+    if (
+      state.fileId !== undefined &&
+      this.uploads.get(state.fileId) === state
+    ) {
+      this.uploads.delete(state.fileId);
+    }
+    state.file = undefined;
+    state.partial = undefined;
+  }
+
+  private finalizeUploadState(state: UploadState, failed: boolean) {
+    if (state.stage === 'Paused' || failed) return;
+    if (state.stage === 'Completed') {
+      this.removeUploadState(state);
+      return;
+    }
+    this.cancelUpload(state);
   }
 
   public ensureDirectoryExists(path: string, parentId: number | null) {

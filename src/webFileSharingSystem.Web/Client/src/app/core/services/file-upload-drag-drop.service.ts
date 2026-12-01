@@ -32,6 +32,7 @@ export class FileUploadDragDropService {
 
     await lastValueFrom(
       this.uploadService.uploadFiles(directories, files, destinationFolderId),
+      { defaultValue: undefined },
     );
   }
 
