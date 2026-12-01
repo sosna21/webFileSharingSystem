@@ -55,6 +55,10 @@ describe('FileShareService', () => {
   let addFileShareModal: ReturnType<
     typeof vi.fn<ModalService['addFileShareModal']>
   >;
+  let copyToClipboard: ReturnType<
+    typeof vi.fn<ModalService['copyToClipboard']>
+  >;
+  let closeAllModals: ReturnType<typeof vi.fn<ModalService['closeAll']>>;
   let confirmChoice: ReturnType<typeof vi.fn<ModalService['confirmChoice']>>;
   let showToast: ReturnType<typeof vi.fn<ToastService['show']>>;
   let setLoading: ReturnType<
@@ -67,11 +71,13 @@ describe('FileShareService', () => {
   let currentUserFiles: AppFile[];
   let editModalResult: Promise<UpdateFileShareRequest | null>;
   let shareModalResult: Promise<AddShareRequest[] | null>;
+  let copyModalResult: Promise<boolean>;
   let confirmationResult: Promise<boolean>;
 
   beforeEach(() => {
     editModalResult = Promise.resolve(null);
     shareModalResult = Promise.resolve(null);
+    copyModalResult = Promise.resolve(false);
     confirmationResult = Promise.resolve(false);
     editFileShareModal = vi.fn<ModalService['editFileShareModal']>(
       () => editModalResult,
@@ -86,6 +92,10 @@ describe('FileShareService', () => {
         return shareModalResult;
       },
     );
+    copyToClipboard = vi.fn<ModalService['copyToClipboard']>(
+      () => copyModalResult,
+    );
+    closeAllModals = vi.fn<ModalService['closeAll']>();
     confirmChoice = vi.fn<ModalService['confirmChoice']>(
       () => confirmationResult,
     );
@@ -120,9 +130,14 @@ describe('FileShareService', () => {
         { provide: ToastService, useValue: { show: showToast } },
         {
           provide: ModalService,
-          useValue: { editFileShareModal, addFileShareModal, confirmChoice },
+          useValue: {
+            editFileShareModal,
+            addFileShareModal,
+            copyToClipboard,
+            closeAll: closeAllModals,
+            confirmChoice,
+          },
         },
-        { provide: DownloadService, useValue: {} },
       ],
     });
 
@@ -957,5 +972,93 @@ describe('FileShareService', () => {
     expect(currentUserFiles.find((current) => current.id === file.id)).toEqual(
       expect.objectContaining({ isShared: true, sharedUntil: null }),
     );
+  });
+
+  it('generates and copies a download link successfully', async () => {
+    const fileIds = [91, 92];
+    const downloadUrl = `${environment.apiUrl}/Download/url?fileIds=91&fileIds=92`;
+    const generatedUrl = 'https://files.example.test/download/token';
+    copyModalResult = Promise.resolve(true);
+
+    const resultPromise = service.generateShareLinkWithFeedback(fileIds);
+    const request = httpTesting.expectOne(downloadUrl);
+
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual({});
+    request.flush({ url: generatedUrl });
+    await expect(resultPromise).resolves.toBeUndefined();
+
+    expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(
+      { textToCopy: generatedUrl, title: 'Share Link' },
+      true,
+    );
+    expect(closeAllModals).toHaveBeenCalledExactlyOnceWith();
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(
+      'Copied to Clipboard',
+      'Share link has been copied to clipboard',
+      MessageSeverity.success,
+    );
+  });
+
+  it('does not close modals or show success feedback when link copying is canceled', async () => {
+    const fileIds = [93];
+    const generatedUrl = 'https://files.example.test/download/canceled';
+    copyModalResult = Promise.resolve(false);
+
+    const resultPromise = service.generateShareLinkWithFeedback(fileIds, false);
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Download/url?fileIds=93`,
+    );
+    request.flush({ url: generatedUrl });
+    await expect(resultPromise).resolves.toBeUndefined();
+
+    expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(
+      { textToCopy: generatedUrl, title: 'Share Link' },
+      false,
+    );
+    expect(closeAllModals).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('shows download-link errors without opening the copy modal', async () => {
+    const resultPromise = service.generateShareLinkWithFeedback([94]);
+    const request = httpTesting.expectOne(
+      `${environment.apiUrl}/Download/url?fileIds=94`,
+    );
+    request.flush('Link service unavailable', {
+      status: 500,
+      statusText: 'Server Error',
+    });
+
+    await expect(resultPromise).resolves.toBeUndefined();
+
+    expect(copyToClipboard).not.toHaveBeenCalled();
+    expect(closeAllModals).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(
+      'Link Generation Failed',
+      'Link service unavailable',
+      MessageSeverity.error,
+    );
+  });
+
+  it('handles an empty download-link observable without rejecting', async () => {
+    const fileIds = [95];
+    const getDownloadLink = vi
+      .spyOn(TestBed.inject(DownloadService), 'getDownloadLink')
+      .mockReturnValue(EMPTY);
+
+    await expect(
+      service.generateShareLinkWithFeedback(fileIds),
+    ).resolves.toBeUndefined();
+
+    expect(getDownloadLink).toHaveBeenCalledExactlyOnceWith(fileIds);
+    expect(copyToClipboard).not.toHaveBeenCalled();
+    expect(closeAllModals).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(
+      'Link Generation Failed',
+      'EmptyError: no elements in sequence',
+      MessageSeverity.error,
+    );
+    httpTesting.expectNone((request) => request.method === 'POST');
   });
 });
