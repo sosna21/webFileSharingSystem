@@ -19,6 +19,7 @@ import { UpdateFileShareRequest } from '../models/update-share-request.model';
 import { DownloadService } from './download.service';
 import { FileOperationsService } from './file-operations.service';
 import { FileShareService } from './file-share.service';
+import { FileViewService } from './file-view.service';
 import { ModalService } from './modal.service';
 import { ToastService } from './toast.service';
 
@@ -51,30 +52,76 @@ describe('FileShareService', () => {
   let editFileShareModal: ReturnType<
     typeof vi.fn<ModalService['editFileShareModal']>
   >;
+  let addFileShareModal: ReturnType<
+    typeof vi.fn<ModalService['addFileShareModal']>
+  >;
   let confirmChoice: ReturnType<typeof vi.fn<ModalService['confirmChoice']>>;
   let showToast: ReturnType<typeof vi.fn<ToastService['show']>>;
+  let setLoading: ReturnType<
+    typeof vi.fn<FileOperationsService['setLoading']>
+  >;
+  let updateUserFile: ReturnType<
+    typeof vi.fn<FileOperationsService['updateUserFile']>
+  >;
+  let loadingFileIds: Set<number>;
+  let currentUserFiles: AppFile[];
   let editModalResult: Promise<UpdateFileShareRequest | null>;
+  let shareModalResult: Promise<AddShareRequest[] | null>;
   let confirmationResult: Promise<boolean>;
 
   beforeEach(() => {
     editModalResult = Promise.resolve(null);
+    shareModalResult = Promise.resolve(null);
     confirmationResult = Promise.resolve(false);
     editFileShareModal = vi.fn<ModalService['editFileShareModal']>(
       () => editModalResult,
+    );
+    addFileShareModal = vi.fn<ModalService['addFileShareModal']>(
+      (options) => {
+        options.filesToShare.forEach((file) => {
+          if (!currentUserFiles.some((current) => current.id === file.id)) {
+            currentUserFiles = [...currentUserFiles, file];
+          }
+        });
+        return shareModalResult;
+      },
     );
     confirmChoice = vi.fn<ModalService['confirmChoice']>(
       () => confirmationResult,
     );
     showToast = vi.fn<ToastService['show']>();
+    loadingFileIds = new Set<number>();
+    currentUserFiles = [];
+    setLoading = vi.fn<FileOperationsService['setLoading']>((id, loading) => {
+      if (loading) loadingFileIds.add(id);
+      else loadingFileIds.delete(id);
+    });
+    updateUserFile = vi.fn<FileOperationsService['updateUserFile']>(
+      (fileId, updates) => {
+        currentUserFiles = currentUserFiles.map((file) =>
+          file.id === fileId ? { ...file, ...updates } : file,
+        );
+      },
+    );
 
     TestBed.configureTestingModule({
       providers: [
         FileShareService,
         provideHttpClient(),
         provideHttpClientTesting(),
-        { provide: FileOperationsService, useValue: {} },
+        {
+          provide: FileOperationsService,
+          useValue: { setLoading, updateUserFile },
+        },
+        {
+          provide: FileViewService,
+          useValue: { userFiles: () => currentUserFiles },
+        },
         { provide: ToastService, useValue: { show: showToast } },
-        { provide: ModalService, useValue: { editFileShareModal, confirmChoice } },
+        {
+          provide: ModalService,
+          useValue: { editFileShareModal, addFileShareModal, confirmChoice },
+        },
         { provide: DownloadService, useValue: {} },
       ],
     });
@@ -464,6 +511,451 @@ describe('FileShareService', () => {
       'Share Cancellation',
       'Cancelled 2 share(s) successfully',
       MessageSeverity.success,
+    );
+  });
+
+  it('does not start sharing when the share modal is canceled', async () => {
+    const file = createAppFile(81, 'canceled-share.txt');
+
+    const result = await service.shareFilesWithFeedback([file]);
+
+    expect(addFileShareModal).toHaveBeenCalledExactlyOnceWith(
+      {
+        title: `Share '${file.fileName}'`,
+        filesToShare: [file],
+      },
+      true,
+      expect.anything(),
+    );
+    expect(result).toBeUndefined();
+    expect(setLoading).not.toHaveBeenCalled();
+    expect(loadingFileIds).toEqual(new Set<number>());
+    expect(updateUserFile).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+    httpTesting.expectNone((request) => request.method === 'POST');
+  });
+
+  it('shares one file with multiple recipients and reports plural success', async () => {
+    const file = createAppFile(82, 'multi-recipient.txt');
+    const shareRequests: AddShareRequest[] = [
+      {
+        UserNameToShareWith: 'first@example.test',
+        AccessMode: ShareAccessMode.ReadOnly,
+        ShareValidTo: new Date('2027-01-01T00:00:00.000Z'),
+      },
+      {
+        UserNameToShareWith: 'second@example.test',
+        AccessMode: ShareAccessMode.ReadWrite,
+        ShareValidTo: new Date('2027-06-01T00:00:00.000Z'),
+      },
+    ];
+    shareModalResult = Promise.resolve(shareRequests);
+
+    const resultPromise = service.shareFilesWithFeedback([file]);
+    await expect(resultPromise).resolves.toBeUndefined();
+
+    expect(addFileShareModal).toHaveBeenCalledExactlyOnceWith(
+      {
+        title: `Share '${file.fileName}'`,
+        filesToShare: [file],
+      },
+      true,
+      expect.anything(),
+    );
+    expect(setLoading).toHaveBeenNthCalledWith(1, file.id, true);
+    expect(setLoading).toHaveBeenNthCalledWith(2, file.id, true);
+    expect(loadingFileIds).toEqual(new Set([file.id]));
+    expect(updateUserFile).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+
+    const posts = httpTesting.match(`${sharesUrl}/${file.id}`);
+    expect(posts).toHaveLength(2);
+    const firstPost = posts[0];
+    const secondPost = posts[1];
+    if (!firstPost || !secondPost) {
+      throw new Error('Expected one POST request for each recipient');
+    }
+    expect(firstPost.request.method).toBe('POST');
+    expect(firstPost.request.body).toEqual(shareRequests[0]);
+    expect(secondPost.request.method).toBe('POST');
+    expect(secondPost.request.body).toEqual(shareRequests[1]);
+
+    const firstResponse: Share = {
+      shareId: 91,
+      sharedWithUserName: shareRequests[0].UserNameToShareWith,
+      accessMode: shareRequests[0].AccessMode,
+      validUntil: '2027-01-01T00:00:00.000Z',
+    };
+    const secondResponse: Share = {
+      shareId: 92,
+      sharedWithUserName: shareRequests[1].UserNameToShareWith,
+      accessMode: shareRequests[1].AccessMode,
+      validUntil: '2027-06-01T00:00:00.000Z',
+    };
+    firstPost.flush(firstResponse);
+    secondPost.flush(secondResponse);
+
+    expect(updateUserFile).toHaveBeenCalledTimes(2);
+    expect(updateUserFile).toHaveBeenCalledWith(file.id, {
+      isShared: true,
+      sharedUntil: '2027-01-01T00:00:00.000Z',
+    });
+    expect(updateUserFile).toHaveBeenCalledWith(file.id, {
+      isShared: true,
+      sharedUntil: '2027-06-01T00:00:00.000Z',
+    });
+    expect(setLoading).toHaveBeenNthCalledWith(3, file.id, false);
+    expect(setLoading).toHaveBeenNthCalledWith(4, file.id, false);
+    expect(loadingFileIds).toEqual(new Set<number>());
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(
+      'File Share',
+      'Files shared successfully',
+      MessageSeverity.success,
+    );
+  });
+
+  it('shares every file-recipient combination for multiple files', async () => {
+    const files = [
+      createAppFile(83, 'first-file.txt'),
+      createAppFile(84, 'second-file.txt'),
+    ];
+    const recipients: AddShareRequest[] = [
+      {
+        UserNameToShareWith: 'first-recipient@example.test',
+        AccessMode: ShareAccessMode.ReadOnly,
+      },
+      {
+        UserNameToShareWith: 'second-recipient@example.test',
+        AccessMode: ShareAccessMode.ReadWrite,
+      },
+    ];
+    const combinations = files.flatMap((file) =>
+      recipients.map((shareRequest) => ({ file, shareRequest })),
+    );
+    shareModalResult = Promise.resolve(recipients);
+
+    await expect(service.shareFilesWithFeedback(files)).resolves.toBeUndefined();
+
+    expect(addFileShareModal).toHaveBeenCalledExactlyOnceWith(
+      {
+        title: 'Share 2 files',
+        filesToShare: files,
+      },
+      true,
+      expect.anything(),
+    );
+    expect(setLoading).toHaveBeenCalledTimes(combinations.length);
+    files.forEach((file) => {
+      expect(setLoading).toHaveBeenCalledWith(file.id, true);
+      expect(loadingFileIds.has(file.id)).toBe(true);
+    });
+
+    const posts = httpTesting.match((request) => request.method === 'POST');
+    expect(posts).toHaveLength(combinations.length);
+    posts.forEach((post, index) => {
+      const combination = combinations[index];
+      if (!combination) {
+        throw new Error('Received more POST requests than combinations');
+      }
+      expect(post.request.url).toBe(`${sharesUrl}/${combination.file.id}`);
+      expect(post.request.body).toEqual(combination.shareRequest);
+    });
+
+    posts.forEach((post, index) => {
+      const combination = combinations[index];
+      if (!combination) {
+        throw new Error('Expected each POST to map to a file-recipient pair');
+      }
+      post.flush({
+        shareId: 101 + index,
+        sharedWithUserName: combination.shareRequest.UserNameToShareWith,
+        accessMode: combination.shareRequest.AccessMode,
+        validUntil: null,
+      } satisfies Share);
+    });
+
+    expect(updateUserFile).toHaveBeenCalledTimes(combinations.length);
+    files.forEach((file) => {
+      expect(
+        updateUserFile.mock.calls.filter(([fileId]) => fileId === file.id),
+      ).toHaveLength(recipients.length);
+      expect(updateUserFile).toHaveBeenCalledWith(
+        file.id,
+        expect.objectContaining({ isShared: true }),
+      );
+      expect(loadingFileIds.has(file.id)).toBe(false);
+    });
+    expect(setLoading).toHaveBeenCalledTimes(combinations.length * 2);
+    expect(showToast).toHaveBeenCalledExactlyOnceWith(
+      'File Share',
+      'Files shared successfully',
+      MessageSeverity.success,
+    );
+  });
+
+  it('updates only successful shares and clears loading after partial failures settle', async () => {
+    const files = [
+      createAppFile(85, 'partially-shared.txt'),
+      createAppFile(86, 'fully-shared.txt'),
+      createAppFile(87, 'failed-share.txt'),
+    ];
+    const recipients: AddShareRequest[] = [
+      {
+        UserNameToShareWith: 'first-recipient@example.test',
+        AccessMode: ShareAccessMode.ReadOnly,
+      },
+      {
+        UserNameToShareWith: 'second-recipient@example.test',
+        AccessMode: ShareAccessMode.ReadWrite,
+      },
+    ];
+    const combinations = files.flatMap((file) =>
+      recipients.map((shareRequest) => ({ file, shareRequest })),
+    );
+    const failureMessages = new Map<number, string>([
+      [1, 'First file recipient rejected'],
+      [4, 'Failed file recipient one rejected'],
+      [5, 'Failed file recipient two rejected'],
+    ]);
+    shareModalResult = Promise.resolve(recipients);
+
+    await expect(service.shareFilesWithFeedback(files)).resolves.toBeUndefined();
+
+    expect(setLoading).toHaveBeenCalledTimes(combinations.length);
+    expect(loadingFileIds).toEqual(new Set(files.map((file) => file.id)));
+
+    const posts = httpTesting.match((request) => request.method === 'POST');
+    expect(posts).toHaveLength(combinations.length);
+    posts.forEach((post, index) => {
+      const combination = combinations[index];
+      if (!combination) {
+        throw new Error('Received more POST requests than combinations');
+      }
+      expect(post.request.url).toBe(`${sharesUrl}/${combination.file.id}`);
+      expect(post.request.body).toEqual(combination.shareRequest);
+    });
+
+    const successfulIndexes = new Set([0, 2, 3]);
+    posts.forEach((post, index) => {
+      const combination = combinations[index];
+      if (!combination) {
+        throw new Error('Expected each POST to map to a file-recipient pair');
+      }
+
+      const failureMessage = failureMessages.get(index);
+      if (failureMessage) {
+        post.flush(failureMessage, {
+          status: 403,
+          statusText: 'Forbidden',
+        });
+        return;
+      }
+
+      if (!successfulIndexes.has(index)) {
+        throw new Error(`Unexpected outcome for POST request ${index}`);
+      }
+      post.flush({
+        shareId: 111 + index,
+        sharedWithUserName: combination.shareRequest.UserNameToShareWith,
+        accessMode: combination.shareRequest.AccessMode,
+        validUntil: null,
+      } satisfies Share);
+    });
+
+    expect(updateUserFile).toHaveBeenCalledTimes(successfulIndexes.size);
+    expect(
+      updateUserFile.mock.calls.map(([fileId]) => fileId).sort(),
+    ).toEqual([files[0].id, files[1].id, files[1].id].sort());
+    expect(updateUserFile).not.toHaveBeenCalledWith(
+      files[2].id,
+      expect.anything(),
+    );
+    expect(updateUserFile).toHaveBeenCalledWith(
+      files[0].id,
+      expect.objectContaining({ isShared: true }),
+    );
+    expect(updateUserFile).toHaveBeenCalledWith(
+      files[1].id,
+      expect.objectContaining({ isShared: true }),
+    );
+
+    failureMessages.forEach((message, index) => {
+      const combination = combinations[index];
+      if (!combination) {
+        throw new Error('Expected each failed request to map to a combination');
+      }
+      expect(showToast).toHaveBeenCalledWith(
+        `Failed to share file: "${combination.file.fileName}"`,
+        message,
+        MessageSeverity.error,
+      );
+    });
+    expect(showToast).toHaveBeenCalledWith(
+      'File Share',
+      'Files shared successfully',
+      MessageSeverity.success,
+    );
+    expect(showToast).toHaveBeenCalledTimes(failureMessages.size + 1);
+
+    files.forEach((file) => {
+      expect(loadingFileIds.has(file.id)).toBe(false);
+      expect(
+        setLoading.mock.calls.filter(
+          ([fileId, loading]) => fileId === file.id && !loading,
+        ),
+      ).toHaveLength(recipients.length);
+    });
+  });
+
+  it('merges overlapping finite expirations against the latest file state', async () => {
+    const file = {
+      ...createAppFile(88, 'overlapping-shares.txt'),
+      isShared: true,
+      sharedUntil: '2027-06-01T00:00:00.000Z',
+    };
+    const laterRequest: AddShareRequest = {
+      UserNameToShareWith: 'later@example.test',
+      AccessMode: ShareAccessMode.ReadOnly,
+      ShareValidTo: new Date('2027-12-01T00:00:00.000Z'),
+    };
+    const earlierRequest: AddShareRequest = {
+      UserNameToShareWith: 'earlier@example.test',
+      AccessMode: ShareAccessMode.ReadOnly,
+      ShareValidTo: new Date('2027-10-01T00:00:00.000Z'),
+    };
+    const startWorkflow = async (request: AddShareRequest) => {
+      shareModalResult = Promise.resolve([request]);
+      await service.shareFilesWithFeedback([file]);
+      const post = httpTesting.expectOne(`${sharesUrl}/${file.id}`);
+      expect(post.request.body).toEqual(request);
+      return post;
+    };
+
+    const laterPost = await startWorkflow(laterRequest);
+    const earlierPost = await startWorkflow(earlierRequest);
+
+    laterPost.flush({
+      shareId: 121,
+      sharedWithUserName: laterRequest.UserNameToShareWith,
+      accessMode: laterRequest.AccessMode,
+      validUntil: '2027-12-01T00:00:00.000Z',
+    } satisfies Share);
+    earlierPost.flush({
+      shareId: 122,
+      sharedWithUserName: earlierRequest.UserNameToShareWith,
+      accessMode: earlierRequest.AccessMode,
+      validUntil: '2027-10-01T00:00:00.000Z',
+    } satisfies Share);
+
+    expect(updateUserFile).toHaveBeenNthCalledWith(1, file.id, {
+      isShared: true,
+      sharedUntil: '2027-12-01T00:00:00.000Z',
+    });
+    expect(updateUserFile).toHaveBeenNthCalledWith(2, file.id, {
+      isShared: true,
+      sharedUntil: '2027-12-01T00:00:00.000Z',
+    });
+    expect(currentUserFiles.find((current) => current.id === file.id)).toEqual(
+      expect.objectContaining({
+        isShared: true,
+        sharedUntil: '2027-12-01T00:00:00.000Z',
+      }),
+    );
+  });
+
+  it('keeps an indefinite aggregate when a finite overlapping share succeeds later', async () => {
+    const file = createAppFile(89, 'indefinite-first.txt');
+    const indefiniteRequest: AddShareRequest = {
+      UserNameToShareWith: 'indefinite@example.test',
+      AccessMode: ShareAccessMode.ReadOnly,
+    };
+    const finiteRequest: AddShareRequest = {
+      UserNameToShareWith: 'finite@example.test',
+      AccessMode: ShareAccessMode.ReadOnly,
+      ShareValidTo: new Date('2027-10-01T00:00:00.000Z'),
+    };
+    const startWorkflow = async (request: AddShareRequest) => {
+      shareModalResult = Promise.resolve([request]);
+      await service.shareFilesWithFeedback([file]);
+      const post = httpTesting.expectOne(`${sharesUrl}/${file.id}`);
+      expect(post.request.body).toEqual(request);
+      return post;
+    };
+
+    const indefinitePost = await startWorkflow(indefiniteRequest);
+    const finitePost = await startWorkflow(finiteRequest);
+
+    indefinitePost.flush({
+      shareId: 123,
+      sharedWithUserName: indefiniteRequest.UserNameToShareWith,
+      accessMode: indefiniteRequest.AccessMode,
+      validUntil: null,
+    } satisfies Share);
+    finitePost.flush({
+      shareId: 124,
+      sharedWithUserName: finiteRequest.UserNameToShareWith,
+      accessMode: finiteRequest.AccessMode,
+      validUntil: '2027-10-01T00:00:00.000Z',
+    } satisfies Share);
+
+    expect(updateUserFile).toHaveBeenNthCalledWith(1, file.id, {
+      isShared: true,
+      sharedUntil: null,
+    });
+    expect(updateUserFile).toHaveBeenNthCalledWith(2, file.id, {
+      isShared: true,
+      sharedUntil: null,
+    });
+    expect(currentUserFiles.find((current) => current.id === file.id)).toEqual(
+      expect.objectContaining({ isShared: true, sharedUntil: null }),
+    );
+  });
+
+  it('sets the aggregate to indefinite when an overlapping indefinite share succeeds last', async () => {
+    const file = createAppFile(90, 'indefinite-last.txt');
+    const finiteRequest: AddShareRequest = {
+      UserNameToShareWith: 'finite@example.test',
+      AccessMode: ShareAccessMode.ReadOnly,
+      ShareValidTo: new Date('2027-10-01T00:00:00.000Z'),
+    };
+    const indefiniteRequest: AddShareRequest = {
+      UserNameToShareWith: 'indefinite@example.test',
+      AccessMode: ShareAccessMode.ReadOnly,
+    };
+    const startWorkflow = async (request: AddShareRequest) => {
+      shareModalResult = Promise.resolve([request]);
+      await service.shareFilesWithFeedback([file]);
+      const post = httpTesting.expectOne(`${sharesUrl}/${file.id}`);
+      expect(post.request.body).toEqual(request);
+      return post;
+    };
+
+    const finitePost = await startWorkflow(finiteRequest);
+    const indefinitePost = await startWorkflow(indefiniteRequest);
+
+    finitePost.flush({
+      shareId: 125,
+      sharedWithUserName: finiteRequest.UserNameToShareWith,
+      accessMode: finiteRequest.AccessMode,
+      validUntil: '2027-10-01T00:00:00.000Z',
+    } satisfies Share);
+    indefinitePost.flush({
+      shareId: 126,
+      sharedWithUserName: indefiniteRequest.UserNameToShareWith,
+      accessMode: indefiniteRequest.AccessMode,
+      validUntil: null,
+    } satisfies Share);
+
+    expect(updateUserFile).toHaveBeenNthCalledWith(1, file.id, {
+      isShared: true,
+      sharedUntil: '2027-10-01T00:00:00.000Z',
+    });
+    expect(updateUserFile).toHaveBeenNthCalledWith(2, file.id, {
+      isShared: true,
+      sharedUntil: null,
+    });
+    expect(currentUserFiles.find((current) => current.id === file.id)).toEqual(
+      expect.objectContaining({ isShared: true, sharedUntil: null }),
     );
   });
 });
