@@ -963,6 +963,39 @@ describe('FileShareService', () => {
     });
   });
 
+  it('clears loading for all files when share requests complete without emitting', async () => {
+    const files = [
+      createAppFile(98, 'empty-first-file.txt'),
+      createAppFile(99, 'empty-second-file.txt'),
+    ];
+    shareModalResult = Promise.resolve([
+      {
+        UserNameToShareWith: 'recipient@example.test',
+        AccessMode: ShareAccessMode.ReadOnly,
+      },
+    ]);
+    const shareFile = vi
+      .spyOn(service, 'shareFile')
+      .mockReturnValue(EMPTY);
+
+    await expect(service.shareFilesWithFeedback(files)).resolves.toBeUndefined();
+
+    expect(shareFile).toHaveBeenCalledTimes(files.length);
+    expect(loadingFileIds).toEqual(new Set<number>());
+    files.forEach((file) => {
+      expect(setLoading).toHaveBeenCalledWith(file.id, true);
+      expect(setLoading).toHaveBeenCalledWith(file.id, false);
+      expect(
+        setLoading.mock.calls.filter(
+          ([fileId, loading]) => fileId === file.id && !loading,
+        ),
+      ).toHaveLength(1);
+    });
+    expect(updateUserFile).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+    httpTesting.expectNone((request) => request.method === 'POST');
+  });
+
   it('merges overlapping finite expirations against the latest file state', async () => {
     const file = {
       ...createAppFile(88, 'overlapping-shares.txt'),
