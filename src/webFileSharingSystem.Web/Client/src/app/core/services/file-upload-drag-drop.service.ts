@@ -65,8 +65,8 @@ export class FileUploadDragDropService {
       fls: { file: File; path: string }[],
     ) {
       if (entry.isFile) {
-        const file: File = await new Promise((resolve) =>
-          (entry as FileSystemFileEntry).file(resolve),
+        const file: File = await new Promise((resolve, reject) =>
+          (entry as FileSystemFileEntry).file(resolve, reject),
         );
         fls.push({ file, path: path + file.name });
       } else if (entry.isDirectory) {
@@ -76,8 +76,8 @@ export class FileUploadDragDropService {
         const reader = (entry as FileSystemDirectoryEntry).createReader();
         let batch: FileSystemEntry[];
         do {
-          batch = await new Promise<FileSystemEntry[]>((resolve) =>
-            reader.readEntries(resolve),
+          batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
+            reader.readEntries(resolve, reject),
           );
 
           for (const ent of batch) {
