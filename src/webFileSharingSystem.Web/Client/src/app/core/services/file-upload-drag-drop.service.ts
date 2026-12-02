@@ -74,13 +74,16 @@ export class FileUploadDragDropService {
         dirs.push({ path: dirPath });
 
         const reader = (entry as FileSystemDirectoryEntry).createReader();
-        const entries: FileSystemEntry[] = await new Promise((resolve) =>
-          reader.readEntries(resolve),
-        );
+        let batch: FileSystemEntry[];
+        do {
+          batch = await new Promise<FileSystemEntry[]>((resolve) =>
+            reader.readEntries(resolve),
+          );
 
-        for (const ent of entries) {
-          await traverse(ent, dirPath, dirs, fls);
-        }
+          for (const ent of batch) {
+            await traverse(ent, dirPath, dirs, fls);
+          }
+        } while (batch.length > 0);
       }
     }
   }
