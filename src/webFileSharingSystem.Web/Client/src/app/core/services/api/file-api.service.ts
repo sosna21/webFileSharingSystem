@@ -24,7 +24,8 @@ export class FileApiService {
   private readonly http = inject(HttpClient);
 
   renameFile(id: number, newFileName: string) {
-    const api = `${this.fileUrl}/Rename/${id}?name=${newFileName}`;
+    const params = new URLSearchParams({ name: newFileName });
+    const api = `${this.fileUrl}/Rename/${id}?${params.toString()}`;
     return this.http.put(api, null);
   }
 
@@ -34,7 +35,7 @@ export class FileApiService {
   }
 
   createDirectory(name: string, parentId: number | null) {
-    const api = `${this.fileUrl}/CreateDir/${name}${
+    const api = `${this.fileUrl}/CreateDir/${encodeURIComponent(name)}${
       parentId ? '?parentId=' + parentId : ''
     }`;
     return this.http.post<AppFile | SharedFile>(api, null);

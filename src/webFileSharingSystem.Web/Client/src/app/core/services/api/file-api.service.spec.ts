@@ -8,10 +8,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { environment } from '../../../../environments/environment';
 import { AppFile } from '../../models/app-file.model';
 import { FileStatus } from '../../models/base-file.model';
+import { FileResponse } from '../../models/file-response.model';
 import { SharedFile } from '../../models/shared-file.model';
+import { UploadStateDto } from '../../models/upload-state.model';
 import { FileApiService } from './file-api.service';
 
 const fileUrl = `${environment.apiUrl}/File`;
+const activeUploadsUrl = `${environment.apiUrl}/upload/active`;
 
 function createAppFile(
   id: number,
@@ -62,7 +65,7 @@ describe('FileApiService', () => {
 
   it('renames a file with PUT and emits the successful response', () => {
     const fileId = 12;
-    const fileName = 'draft.txt';
+    const fileName = 'draft & final#+.txt';
     const response = { message: 'Renamed' };
     let emittedResponse: object | undefined;
     let completed = false;
@@ -77,10 +80,12 @@ describe('FileApiService', () => {
     });
 
     const request = httpTesting.expectOne(
-      `${fileUrl}/Rename/${fileId}?name=${fileName}`,
+      (req) => req.url.startsWith(`${fileUrl}/Rename/${fileId}?`),
     );
     expect(request.request.method).toBe('PUT');
     expect(request.request.body).toBeNull();
+    const requestUrl = new URL(request.request.urlWithParams);
+    expect(requestUrl.searchParams.getAll('name')).toEqual([fileName]);
     request.flush(response);
 
     expect(emittedResponse).toEqual(response);
@@ -142,6 +147,32 @@ describe('FileApiService', () => {
       expect(completed).toBe(true);
     },
   );
+
+  it('creates a directory with reserved characters preserved in the path segment', () => {
+    const name = 'Budget ? # & Plan';
+    const parentId = 7;
+    const response = createAppFile(29, name, parentId);
+    let emittedResponse: AppFile | SharedFile | undefined;
+
+    service.createDirectory(name, parentId).subscribe((value) => {
+      emittedResponse = value;
+    });
+
+    const request = httpTesting.expectOne((req) =>
+      req.url.startsWith(`${fileUrl}/CreateDir/`),
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toBeNull();
+
+    const requestUrl = new URL(request.request.urlWithParams);
+    const encodedName = requestUrl.pathname.split('/').pop();
+    expect(encodedName).toBeDefined();
+    expect(decodeURIComponent(encodedName!)).toBe(name);
+    expect(requestUrl.searchParams.get('parentId')).toBe(String(parentId));
+    request.flush(response);
+
+    expect(emittedResponse).toEqual(response);
+  });
 
   it.each([
     { targetDirectoryId: 15, expectedTargetId: 15 },
@@ -227,5 +258,160 @@ describe('FileApiService', () => {
 
     expect(emitted).toBe(true);
     expect(completed).toBe(true);
+  });
+
+  it.each([
+    { directoryId: null, expectedUrl: activeUploadsUrl },
+    {
+      directoryId: 23,
+      expectedUrl: `${activeUploadsUrl}?directoryId=23`,
+    },
+  ])(
+    'gets active uploads for directory $directoryId',
+    ({ directoryId, expectedUrl }) => {
+      const response: UploadStateDto[] = [
+        {
+          fileId: 51,
+          persistenceMap: new Uint8Array([0xff]),
+          uploadProgress: 0.5,
+          status: FileStatus.Incomplete,
+        },
+      ];
+      let emittedResponse: UploadStateDto[] | undefined;
+      let completed = false;
+
+      service.getActiveUploads(directoryId).subscribe({
+        next: (value) => {
+          emittedResponse = value;
+        },
+        complete: () => {
+          completed = true;
+        },
+      });
+
+      const request = httpTesting.expectOne(expectedUrl);
+      expect(request.request.method).toBe('GET');
+      expect(request.request.body).toBeNull();
+      request.flush(response);
+
+      expect(emittedResponse).toEqual(response);
+      expect(completed).toBe(true);
+    },
+  );
+
+  it('gets files with default pagination and emits the paginated response', () => {
+    const response: FileResponse<AppFile> = {
+      items: [createAppFile(61, 'quarterly-report.pdf', null)],
+      pageIndex: 1,
+      totalPages: 3,
+      totalCount: 27,
+    };
+    let emittedResponse: FileResponse<AppFile> | undefined;
+
+    service.getFiles({ mode: 'GetAll' }).subscribe((value) => {
+      emittedResponse = value;
+    });
+
+    const request = httpTesting.expectOne(
+      `${fileUrl}/GetAll?PageNumber=1&PageSize=9999`,
+    );
+    expect(request.request.method).toBe('GET');
+    request.flush(response);
+
+    expect(emittedResponse).toEqual(response);
+  });
+
+  it('includes custom pagination and parent parameters and round-trips a reserved search phrase', () => {
+    const searchedPhrase = 'a & b+#?';
+    const response: FileResponse<AppFile> = {
+      items: [],
+      pageIndex: 4,
+      totalPages: 4,
+      totalCount: 76,
+    };
+    let emittedResponse: FileResponse<AppFile> | undefined;
+
+    service
+      .getFiles({
+        mode: 'GetAll',
+        pageNumber: 4,
+        pageSize: 20,
+        parentId: 17,
+        searchedPhrase,
+      })
+      .subscribe((value) => {
+        emittedResponse = value;
+      });
+
+    const request = httpTesting.expectOne(
+      `${fileUrl}/GetAll?PageNumber=4&PageSize=20&ParentId=17&SearchedPhrase=a+%26+b%2B%23%3F`,
+    );
+    expect(request.request.method).toBe('GET');
+    expect(
+      new URL(request.request.urlWithParams).searchParams.get(
+        'SearchedPhrase',
+      ),
+    ).toBe(searchedPhrase);
+    request.flush(response);
+
+    expect(emittedResponse).toEqual(response);
+  });
+
+  it('includes a zero parent ID and omits null or undefined parents and empty search phrases', () => {
+    const zeroParentRequest = service
+      .getFiles({
+        mode: 'GetAll',
+        parentId: 0,
+        searchedPhrase: '',
+      })
+      .subscribe();
+
+    const zeroParent = httpTesting.expectOne(
+      `${fileUrl}/GetAll?PageNumber=1&PageSize=9999&ParentId=0`,
+    );
+    expect(zeroParent.request.method).toBe('GET');
+    zeroParent.flush({
+      items: [],
+      pageIndex: 1,
+      totalPages: 0,
+      totalCount: 0,
+    } satisfies FileResponse<AppFile>);
+    zeroParentRequest.unsubscribe();
+
+    service
+      .getFiles({
+        mode: 'GetAll',
+        parentId: null,
+        searchedPhrase: '',
+      })
+      .subscribe();
+    const nullParent = httpTesting.expectOne(
+      `${fileUrl}/GetAll?PageNumber=1&PageSize=9999`,
+    );
+    expect(nullParent.request.method).toBe('GET');
+    nullParent.flush({
+      items: [],
+      pageIndex: 1,
+      totalPages: 0,
+      totalCount: 0,
+    } satisfies FileResponse<AppFile>);
+
+    service
+      .getFiles({
+        mode: 'GetAll',
+        parentId: undefined,
+        searchedPhrase: '',
+      })
+      .subscribe();
+    const undefinedParent = httpTesting.expectOne(
+      `${fileUrl}/GetAll?PageNumber=1&PageSize=9999`,
+    );
+    expect(undefinedParent.request.method).toBe('GET');
+    undefinedParent.flush({
+      items: [],
+      pageIndex: 1,
+      totalPages: 0,
+      totalCount: 0,
+    } satisfies FileResponse<AppFile>);
   });
 });
