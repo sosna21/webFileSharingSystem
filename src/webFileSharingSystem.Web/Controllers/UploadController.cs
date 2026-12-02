@@ -134,7 +134,7 @@ namespace webFileSharingSystem.Web.Controllers
 
         [HttpGet]
         [Route("Active")]
-        public async Task<ActionResult<UploadStateResponse>> GetNonUserFilesStatus(int directoryId,
+        public async Task<ActionResult<UploadStateResponse>> GetNonUserFilesStatus(int? directoryId = null,
             CancellationToken cancellationToken = default)
         {
             var userId = _currentUserService.UserId;

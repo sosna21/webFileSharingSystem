@@ -1290,6 +1290,50 @@ describe('FileViewService', () => {
     });
   });
 
+  it('polls root active third-party uploads and applies returned progress', async () => {
+    vi.useFakeTimers();
+    setup('/disc/home', 1);
+    TestBed.tick();
+
+    httpTesting
+      .expectOne((req) => req.url.startsWith(`${fileUrl}/GetAll?`))
+      .flush(
+        createResponse([
+          createAppFile(1, 'root-active-upload.bin', {
+            createdBy: 2,
+            fileStatus: FileStatus.Incomplete,
+            uploadProgress: 15,
+            progressStatus: ProgressStatus.Started,
+          }),
+        ]),
+      );
+    await flushHttpResourceEffects();
+
+    await advancePollingInterval();
+
+    const activeUploadsRequest = httpTesting.expectOne(activeUploadsUrl);
+    expect(activeUploadsRequest.request.method).toBe('GET');
+    expect(activeUploadsRequest.request.urlWithParams).toBe(activeUploadsUrl);
+    activeUploadsRequest.flush([
+      {
+        fileId: 1,
+        persistenceMap: new Uint8Array(),
+        uploadProgress: 65,
+        status: FileStatus.Incomplete,
+      },
+    ]);
+    await flushHttpResourceEffects();
+
+    expect(service.userFiles()).toMatchObject([
+      {
+        id: 1,
+        fileStatus: FileStatus.Incomplete,
+        uploadProgress: 65,
+        progressStatus: ProgressStatus.Stopped,
+      },
+    ]);
+  });
+
   it('keeps uploads unreported by an empty or later response unchanged', async () => {
     vi.useFakeTimers();
     setup('/disc/home', 1);
