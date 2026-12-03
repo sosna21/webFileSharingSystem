@@ -86,7 +86,7 @@ export class ModalService {
 
       return modalRef.result.catch(() => null);
     } catch {
-      return new Promise(() => null);
+      return Promise.resolve(null);
     }
   }
 
@@ -114,7 +114,7 @@ export class ModalService {
 
       return modalRef.result.catch(() => null);
     } catch {
-      return new Promise(() => null);
+      return Promise.resolve(null);
     }
   }
 
@@ -142,7 +142,7 @@ export class ModalService {
 
       return modalRef.result.catch(() => null);
     } catch {
-      return new Promise(() => null);
+      return Promise.resolve(null);
     }
   }
 
@@ -179,7 +179,7 @@ export class ModalService {
 
       return modalRef.result.catch(() => null); // resolves null on cancel
     } catch {
-      return new Promise(() => null);
+      return Promise.resolve(null);
     }
   }
 
@@ -205,7 +205,7 @@ export class ModalService {
 
       return modalRef.result.catch(() => false);
     } catch {
-      return new Promise(() => false);
+      return Promise.resolve(false);
     }
   }
 
@@ -225,7 +225,7 @@ export class ModalService {
         componentInstance.blacklistedNames.set(options.blacklistedNames);
       return modalRef.result.catch(() => null);
     } catch {
-      return new Promise(() => null);
+      return Promise.resolve(null);
     }
   }
 
@@ -245,7 +245,7 @@ export class ModalService {
         componentInstance.blacklistedNames.set(options.blacklistedNames);
       return modalRef.result.catch(() => null);
     } catch {
-      return new Promise(() => null);
+      return Promise.resolve(null);
     }
   }
 
@@ -261,7 +261,7 @@ export class ModalService {
 
       return modalRef.result.catch(() => false);
     } catch {
-      return new Promise(() => false);
+      return Promise.resolve(false);
     }
   }
 }
