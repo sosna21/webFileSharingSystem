@@ -2,7 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { User } from '../models/user.model';
 import { LocalStorageManagementService } from './local-storage-management.service';
-import { DBkeys } from './storage-kays';
+import { DBkeys } from './storage-keys';
 import { ThemeMode, ViewMode } from './state.service';
 
 describe('LocalStorageManagementService', () => {
