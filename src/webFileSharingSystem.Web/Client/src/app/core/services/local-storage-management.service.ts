@@ -1,5 +1,5 @@
 import { Injectable } from '@angular/core';
-import { DBkeys } from './storage-kays';
+import { DBkeys } from './storage-keys';
 import { User } from '../models/user.model';
 import { ThemeMode, ViewMode } from './state.service';
 
