@@ -228,6 +228,7 @@ namespace webFileSharingSystem.Core.Services
             lock (partialFileInfoCache.PartialFileInfo)
             {
                 partialFileInfoCache.PartialFileInfo.PersistenceMap.SetBit(chunkIndex, false);
+                partialFileInfoCache.BitmapVersion++;
                 partialFileInfoCache.IsDirty = true;
             }
 
@@ -361,16 +362,40 @@ namespace webFileSharingSystem.Core.Services
 
             if (!UserFileCache.TryGetValue(key, out var cache)) return Result.Failure("'PartialFileInfo' can not be found");
 
+            long bitmapVersion;
             lock (cache.PartialFileInfo)
             {
                 if (cache.IsJunk)
                     return Result.Failure("'PartialFileInfo' can't be persisted file upload is complete");
 
+                bitmapVersion = cache.BitmapVersion;
                 _unitOfWork.Repository<PartialFileInfo>().Update(cache.PartialFileInfo);
-                cache.IsDirty = false;
+                cache.IsDirty = true;
             }
 
-            await _unitOfWork.Complete();
+            int saveResult;
+            try
+            {
+                saveResult = await _unitOfWork.Complete();
+            }
+            catch (Exception)
+            {
+                lock (cache.PartialFileInfo)
+                    cache.IsDirty = true;
+
+                throw;
+            }
+
+            if (saveResult <= 0)
+            {
+                lock (cache.PartialFileInfo)
+                    cache.IsDirty = true;
+
+                return Result.Failure("Could not persist 'PartialFileInfo'");
+            }
+
+            lock (cache.PartialFileInfo)
+                cache.IsDirty = cache.BitmapVersion != bitmapVersion;
 
             return Result.Success();
         }
@@ -599,6 +624,7 @@ namespace webFileSharingSystem.Core.Services
 
             public bool IsDirty { get; set; }
             public bool IsJunk { get; set; }
+            public long BitmapVersion { get; set; }
             public int UserId { get; set; }
             public Guid FileGuid { get; set; }
             public PartialFileInfo PartialFileInfo { get; set; }

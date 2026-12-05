@@ -85,6 +85,123 @@ namespace webFileSharingSystem.UnitTests.Services
         }
 
         [Fact]
+        public async Task UpdatePartialFileInfoAsync_WhenCommitSucceeds_PersistsBitmapAndClearsDirtyState()
+        {
+            var upload = await CreateReadyUploadAsync(chunkCount: 2);
+
+            var result = await upload.Service.UpdatePartialFileInfoAsync(
+                upload.UserId,
+                upload.File.Id);
+
+            Assert.True(result.Succeeded);
+            Assert.Equal(new byte[] { 0x40 }, upload.UnitOfWork.GetCommittedPersistenceMap(upload.PartialFileInfo));
+            var (isDirty, isJunk) = GetCacheFlags(upload.UserId, upload.File.Id);
+            Assert.False(isDirty);
+            Assert.False(isJunk);
+        }
+
+        [Fact]
+        public async Task UpdatePartialFileInfoAsync_WhenCommitReturnsZero_ReturnsFailureAndKeepsCacheDirty()
+        {
+            var upload = await CreateReadyUploadAsync(chunkCount: 2);
+            upload.UnitOfWork.EnqueueCompleteResult(0);
+
+            var result = await upload.Service.UpdatePartialFileInfoAsync(
+                upload.UserId,
+                upload.File.Id);
+
+            Assert.False(result.Succeeded);
+            Assert.Equal(new byte[] { 0xC0 }, upload.UnitOfWork.GetCommittedPersistenceMap(upload.PartialFileInfo));
+            AssertCacheDirtyAndActive(upload);
+        }
+
+        [Fact]
+        public async Task UpdatePartialFileInfoAsync_WhenCommitThrows_PropagatesAndKeepsCacheDirty()
+        {
+            var upload = await CreateReadyUploadAsync(chunkCount: 2);
+            upload.UnitOfWork.EnqueueCompleteException(new IOException("Simulated partial-info commit failure"));
+
+            await Assert.ThrowsAsync<IOException>(() => upload.Service.UpdatePartialFileInfoAsync(
+                upload.UserId,
+                upload.File.Id));
+
+            Assert.Equal(new byte[] { 0xC0 }, upload.UnitOfWork.GetCommittedPersistenceMap(upload.PartialFileInfo));
+            AssertCacheDirtyAndActive(upload);
+        }
+
+        [Fact]
+        public async Task UpdatePartialFileInfoAsync_AfterFailedCommit_CanBeRetried()
+        {
+            var upload = await CreateReadyUploadAsync(chunkCount: 2);
+            upload.UnitOfWork.EnqueueCompleteResult(0);
+
+            var failedResult = await upload.Service.UpdatePartialFileInfoAsync(
+                upload.UserId,
+                upload.File.Id);
+            Assert.False(failedResult.Succeeded);
+            AssertCacheDirtyAndActive(upload);
+
+            var retryResult = await upload.Service.UpdatePartialFileInfoAsync(
+                upload.UserId,
+                upload.File.Id);
+
+            Assert.True(retryResult.Succeeded);
+            Assert.Equal(new byte[] { 0x40 }, upload.UnitOfWork.GetCommittedPersistenceMap(upload.PartialFileInfo));
+            var (isDirty, isJunk) = GetCacheFlags(upload.UserId, upload.File.Id);
+            Assert.False(isDirty);
+            Assert.False(isJunk);
+        }
+
+        [Fact]
+        public async Task UpdatePartialFileInfoAsync_WhenChunkChangesDuringCommit_KeepsDirtyUntilLatestBitmapIsPersisted()
+        {
+            var upload = await CreateReadyUploadAsync(chunkCount: 2);
+            var completionStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseCompletion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            upload.UnitOfWork.DuringCompleteAsync = async () =>
+            {
+                completionStarted.TrySetResult(true);
+                await releaseCompletion.Task;
+            };
+
+            var persistenceTask = upload.Service.UpdatePartialFileInfoAsync(
+                upload.UserId,
+                upload.File.Id);
+            try
+            {
+                await completionStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+                var secondChunkResult = await upload.Service.UploadFileChunk(
+                    upload.UserId,
+                    upload.File.Id,
+                    1,
+                    new MemoryStream(new byte[] { 0x5A }),
+                    TestContext.Current.CancellationToken);
+                Assert.True(secondChunkResult.Succeeded);
+            }
+            finally
+            {
+                releaseCompletion.TrySetResult(true);
+            }
+
+            var firstPersistenceResult = await persistenceTask;
+            Assert.True(firstPersistenceResult.Succeeded);
+            Assert.Equal(new byte[] { 0x40 }, upload.UnitOfWork.GetCommittedPersistenceMap(upload.PartialFileInfo));
+            AssertCacheDirtyAndActive(upload);
+
+            upload.UnitOfWork.DuringCompleteAsync = null;
+            var retryResult = await upload.Service.UpdatePartialFileInfoAsync(
+                upload.UserId,
+                upload.File.Id);
+
+            Assert.True(retryResult.Succeeded);
+            Assert.Equal(new byte[] { 0x00 }, upload.UnitOfWork.GetCommittedPersistenceMap(upload.PartialFileInfo));
+            var (isDirty, isJunk) = GetCacheFlags(upload.UserId, upload.File.Id);
+            Assert.False(isDirty);
+            Assert.False(isJunk);
+        }
+
+        [Fact]
         public async Task CompleteFileAsync_WhenMetadataCommitSucceeds_CompletesFileAndInvalidatesCache()
         {
             var upload = await CreateReadyUploadAsync();
@@ -357,6 +474,14 @@ namespace webFileSharingSystem.UnitTests.Services
             Assert.False(isJunk);
         }
 
+        private static void AssertCacheDirtyAndActive(ReadyUpload upload)
+        {
+            Assert.NotNull(upload.Service.GetCachedPartialFileInfo(upload.UserId, upload.File.Id));
+            var (isDirty, isJunk) = GetCacheFlags(upload.UserId, upload.File.Id);
+            Assert.True(isDirty);
+            Assert.False(isJunk);
+        }
+
         private static void AssertUnchangedCommittedCreateState(CreationUpload fixture)
         {
             Assert.Equal(fixture.InitialCommittedFileCount, fixture.UnitOfWork.CommittedFileCount);
@@ -392,23 +517,23 @@ namespace webFileSharingSystem.UnitTests.Services
                 (bool)isJunkProperty!.GetValue(cacheEntry)!);
         }
 
-        private static async Task<ReadyUpload> CreateReadyUploadAsync()
+        private static async Task<ReadyUpload> CreateReadyUploadAsync(int chunkCount = 1)
         {
             var userId = Interlocked.Increment(ref _nextUserId);
             var unitOfWork = new TransactionalFakeUnitOfWork();
             var fileGuid = Guid.NewGuid();
             var partialFileInfo = new PartialFileInfo
             {
-                FileSize = 1,
+                FileSize = chunkCount,
                 ChunkSize = 1,
-                PersistenceMap = new byte[] { 0x80 }
+                PersistenceMap = new byte[] { chunkCount == 1 ? (byte)0x80 : (byte)0xC0 }
             };
             var file = new FileEntity
             {
                 UserId = userId,
                 FileName = "complete.bin",
                 MimeType = "application/octet-stream",
-                Size = 1,
+                Size = (ulong)chunkCount,
                 FileGuid = fileGuid,
                 FileStatus = FileStatus.Incomplete,
                 PartialFileInfo = partialFileInfo
@@ -735,7 +860,9 @@ namespace webFileSharingSystem.UnitTests.Services
             public byte[] GetCommittedPersistenceMap(PartialFileInfo partialFileInfo) =>
                 _committedPersistenceMaps[partialFileInfo].ToArray();
 
-            public Task<int> Complete(CancellationToken cancellationToken = default)
+            public Func<Task>? DuringCompleteAsync { get; set; }
+
+            public async Task<int> Complete(CancellationToken cancellationToken = default)
             {
                 BeforeComplete?.Invoke();
                 LastAttemptedFileIds = GetRepository<FileEntity>().Items
@@ -744,20 +871,34 @@ namespace webFileSharingSystem.UnitTests.Services
                 var outcome = _completeOutcomes.Count == 0
                     ? new CompleteOutcome(1, null)
                     : _completeOutcomes.Dequeue();
+                var persistenceMapsAtStart = GetRepository<PartialFileInfo>().Items
+                    .ToDictionary(
+                        partialFileInfo => partialFileInfo,
+                        partialFileInfo => partialFileInfo.PersistenceMap.ToArray());
+
+                if (DuringCompleteAsync is not null)
+                    await DuringCompleteAsync();
 
                 if (outcome.Exception is not null)
                 {
                     RestoreCommittedState();
-                    return Task.FromException<int>(outcome.Exception);
+                    throw outcome.Exception;
                 }
 
                 var result = outcome.Result!.Value;
                 if (result <= 0)
                     RestoreCommittedState();
                 else
+                {
                     CaptureCommittedState();
+                    foreach (var (partialFileInfo, persistenceMap) in persistenceMapsAtStart)
+                    {
+                        if (_committedPersistenceMaps.ContainsKey(partialFileInfo))
+                            _committedPersistenceMaps[partialFileInfo] = persistenceMap;
+                    }
+                }
 
-                return Task.FromResult(result);
+                return result;
             }
 
             private void RestoreCommittedState()
