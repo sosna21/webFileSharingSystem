@@ -124,6 +124,126 @@ namespace webFileSharingSystem.UnitTests.Services
             Assert.Equal("notes.txt", copiedFile!.File.FileName);
         }
 
+        [Fact]
+        public async Task CopyFilesAsync_WhenOtherOwnerHasSameRootName_KeepsOriginalName()
+        {
+            var unitOfWork = new FakeUnitOfWork();
+            var fileRepo = unitOfWork.GetRepository<File>();
+            var userRepo = unitOfWork.GetRepository<ApplicationUser>();
+
+            var sourceOwner = new ApplicationUser("source-owner", null, "source-id", quota: 1024 * 1024);
+            var targetOwner = new ApplicationUser("target-owner", null, "target-id", quota: 1024 * 1024);
+            userRepo.Add(sourceOwner);
+            userRepo.Add(targetOwner);
+
+            var sourceFile = new File
+            {
+                UserId = sourceOwner.Id,
+                FileName = "report.txt"
+            };
+            fileRepo.Add(sourceFile);
+
+            var service = CreateService(unitOfWork);
+
+            var result = await service.CopyFilesAsync(
+                null,
+                new[] { sourceFile.Id },
+                targetOwner.Id,
+                TestContext.Current.CancellationToken);
+
+            Assert.True(result.Item1.Succeeded);
+            var copiedFile = result.Item2?.Single()?.File;
+            Assert.NotNull(copiedFile);
+            Assert.Equal(targetOwner.Id, copiedFile!.UserId);
+            Assert.Null(copiedFile.ParentId);
+            Assert.Equal("report.txt", copiedFile.FileName);
+        }
+
+        [Fact]
+        public async Task CopyFilesAsync_WhenSameOwnerHasRootName_UsesCopySuffix()
+        {
+            var unitOfWork = new FakeUnitOfWork();
+            var fileRepo = unitOfWork.GetRepository<File>();
+            var userRepo = unitOfWork.GetRepository<ApplicationUser>();
+
+            var owner = new ApplicationUser("owner", null, "id", quota: 1024 * 1024);
+            userRepo.Add(owner);
+
+            var existingRootFile = new File
+            {
+                UserId = owner.Id,
+                FileName = "report.txt"
+            };
+            var sourceFolder = new File
+            {
+                UserId = owner.Id,
+                FileName = "Source",
+                IsDirectory = true
+            };
+            fileRepo.Add(existingRootFile);
+            fileRepo.Add(sourceFolder);
+
+            var sourceFile = new File
+            {
+                UserId = owner.Id,
+                ParentId = sourceFolder.Id,
+                FileName = "report.txt"
+            };
+            fileRepo.Add(sourceFile);
+
+            var service = CreateService(unitOfWork);
+
+            var result = await service.CopyFilesAsync(
+                null,
+                new[] { sourceFile.Id },
+                owner.Id,
+                TestContext.Current.CancellationToken);
+
+            Assert.True(result.Item1.Succeeded);
+            var copiedFile = result.Item2?.Single()?.File;
+            Assert.NotNull(copiedFile);
+            Assert.Equal(owner.Id, copiedFile!.UserId);
+            Assert.Null(copiedFile.ParentId);
+            Assert.Equal("report - Copy.txt", copiedFile.FileName);
+        }
+
+        [Fact]
+        public async Task MoveFilesAsync_WhenOtherOwnerHasSameRootName_KeepsOriginalName()
+        {
+            var unitOfWork = new FakeUnitOfWork();
+            var fileRepo = unitOfWork.GetRepository<File>();
+            var userRepo = unitOfWork.GetRepository<ApplicationUser>();
+
+            var sourceOwner = new ApplicationUser("source-owner", null, "source-id", quota: 1024 * 1024)
+            {
+                UsedSpace = 1
+            };
+            var targetOwner = new ApplicationUser("target-owner", null, "target-id", quota: 1024 * 1024);
+            userRepo.Add(sourceOwner);
+            userRepo.Add(targetOwner);
+
+            var fileToMove = new File
+            {
+                UserId = sourceOwner.Id,
+                FileName = "report.txt",
+                Size = 1
+            };
+            fileRepo.Add(fileToMove);
+
+            var service = CreateService(unitOfWork);
+
+            var result = await service.MoveFilesAsync(
+                null,
+                new[] { fileToMove.Id },
+                targetOwner.Id,
+                TestContext.Current.CancellationToken);
+
+            Assert.True(result.Item1.Succeeded);
+            Assert.Equal(targetOwner.Id, fileToMove.UserId);
+            Assert.Null(fileToMove.ParentId);
+            Assert.Equal("report.txt", fileToMove.FileName);
+        }
+
         private static FileService CreateService(FakeUnitOfWork unitOfWork)
         {
             return new FileService(

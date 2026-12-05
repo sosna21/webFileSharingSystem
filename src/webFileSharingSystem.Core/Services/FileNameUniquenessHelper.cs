@@ -35,7 +35,7 @@ namespace webFileSharingSystem.Core.Services
             CancellationToken cancellationToken)
         {
             return (await unitOfWork.Repository<File>()
-                    .FindAsync(new GetAllFileNamesSpecs(parentId), cancellationToken))
+                    .FindAsync(new GetAllFileNamesSpecs(userId, parentId), cancellationToken))
                 .ToHashSet();
         }
 
