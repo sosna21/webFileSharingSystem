@@ -149,6 +149,10 @@ namespace webFileSharingSystem.Core.Services
                     await using var fileStream = await _filePersistenceService.GetFileStream(userId, file.FileGuid!.Value, cancellationToken);
                     await fileStream.CopyToAsync(entryStream, cancellationToken);
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
                 catch (Exception)
                 {
                     return Result.Failure(OperationResult.BadRequest, "One of the files cannot be retrieved.");
