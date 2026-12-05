@@ -15,10 +15,14 @@ namespace webFileSharingSystem.IntegrationTests.Helpers
     {
         private readonly SqlServerContainerFixture _dbFixture;
         private readonly string _storageRoot;
+        private readonly Action<IServiceCollection>? _configureTestServices;
 
-        public IntegrationTestWebApplicationFactory(SqlServerContainerFixture dbFixture)
+        public IntegrationTestWebApplicationFactory(
+            SqlServerContainerFixture dbFixture,
+            Action<IServiceCollection>? configureTestServices = null)
         {
             _dbFixture = dbFixture;
+            _configureTestServices = configureTestServices;
             _storageRoot = Path.Combine(Path.GetTempPath(), "webfilesharingsystem-tests", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(_storageRoot);
         }
@@ -56,6 +60,9 @@ namespace webFileSharingSystem.IntegrationTests.Helpers
                 var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 dbContext.Database.Migrate();
             });
+
+            if (_configureTestServices is not null)
+                builder.ConfigureServices(_configureTestServices);
         }
 
         protected override void Dispose(bool disposing)
