@@ -217,22 +217,37 @@ namespace webFileSharingSystem.Core.Services
             if (chunkIndex < 0 || chunkIndex >= partialFileInfoCache!.PartialFileInfo.NumberOfChunks)
                 return Result.Failure("Chunk index is out of range");
 
-            await _filePersistenceService.SaveChunk(
-                partialFileInfoCache!.UserId,
-                partialFileInfoCache.FileGuid,
-                chunkIndex,
-                partialFileInfoCache.PartialFileInfo.ChunkSize,
-                chunkStream,
-                cancellationToken);
-
-            lock (partialFileInfoCache.PartialFileInfo)
+            var cache = partialFileInfoCache!;
+            await cache.PersistenceGate.WaitAsync(cancellationToken);
+            try
             {
-                partialFileInfoCache.PartialFileInfo.PersistenceMap.SetBit(chunkIndex, false);
-                partialFileInfoCache.BitmapVersion++;
-                partialFileInfoCache.IsDirty = true;
-            }
+                lock (cache.PartialFileInfo)
+                {
+                    if (cache.IsJunk)
+                        return Result.Failure("'PartialFileInfo' can't be updated because file upload is complete");
+                }
 
-            return Result.Success();
+                await _filePersistenceService.SaveChunk(
+                    cache.UserId,
+                    cache.FileGuid,
+                    chunkIndex,
+                    cache.PartialFileInfo.ChunkSize,
+                    chunkStream,
+                    cancellationToken);
+
+                lock (cache.PartialFileInfo)
+                {
+                    cache.PartialFileInfo.PersistenceMap.SetBit(chunkIndex, false);
+                    cache.BitmapVersion++;
+                    cache.IsDirty = true;
+                }
+
+                return Result.Success();
+            }
+            finally
+            {
+                cache.PersistenceGate.Release();
+            }
         }
 
         public async Task<Result> CompleteFileAsync(int userId, int fileId,
@@ -257,54 +272,64 @@ namespace webFileSharingSystem.Core.Services
                     if (file.PartialFileInfo is null) return Result.Failure("File does not contain 'PartialFileInfo'");
                 }
 
-                if (!partialFileInfoCache!.PartialFileInfo.PersistenceMap.CheckIfAllBitsAreZeros())
-                    return Result.Failure("Not all chunks were uploaded correctly to the server");
-
-                file ??= await _unitOfWork.Repository<File>().FindByIdAsync(fileId, cancellationToken);
-
-                if (file is null) return Result.Failure("File does not exist");
-
-                if (file.FileStatus == FileStatus.Completed)
-                    return Result.Success();
-
-                var allChunks = Enumerable.Range(0, partialFileInfoCache.PartialFileInfo.NumberOfChunks);
-                await _filePersistenceService.CommitSavedChunks(userId, partialFileInfoCache.FileGuid, allChunks, file.MimeType, true,
-                    cancellationToken);
-
-                var previousFileStatus = file.FileStatus;
-                file.FileStatus = FileStatus.Completed;
-
-                _unitOfWork.Repository<File>().Update(file);
-
-                lock (partialFileInfoCache.PartialFileInfo)
-                {
-                    _unitOfWork.Repository<PartialFileInfo>().Remove(partialFileInfoCache.PartialFileInfo);
-                }
-
-                int completedEntities;
+                var cache = partialFileInfoCache!;
+                await cache.PersistenceGate.WaitAsync(cancellationToken);
                 try
                 {
-                    completedEntities = await _unitOfWork.Complete(cancellationToken);
-                }
-                catch
-                {
-                    RestoreIncompleteUploadState(file, previousFileStatus, partialFileInfoCache);
-                    throw;
-                }
+                    if (!cache.PartialFileInfo.PersistenceMap.CheckIfAllBitsAreZeros())
+                        return Result.Failure("Not all chunks were uploaded correctly to the server");
 
-                if (completedEntities <= 0)
-                {
-                    RestoreIncompleteUploadState(file, previousFileStatus, partialFileInfoCache);
-                    return Result.Failure("Problem during upload completion");
-                }
+                    file ??= await _unitOfWork.Repository<File>().FindByIdAsync(fileId, cancellationToken);
 
-                lock (partialFileInfoCache.PartialFileInfo)
-                {
-                    partialFileInfoCache.IsJunk = true;
-                    partialFileInfoCache.IsDirty = false;
-                }
+                    if (file is null) return Result.Failure("File does not exist");
 
-                return Result.Success();
+                    if (file.FileStatus == FileStatus.Completed)
+                        return Result.Success();
+
+                    var allChunks = Enumerable.Range(0, cache.PartialFileInfo.NumberOfChunks);
+                    await _filePersistenceService.CommitSavedChunks(userId, cache.FileGuid, allChunks, file.MimeType, true,
+                        cancellationToken);
+
+                    var previousFileStatus = file.FileStatus;
+                    file.FileStatus = FileStatus.Completed;
+
+                    _unitOfWork.Repository<File>().Update(file);
+
+                    lock (cache.PartialFileInfo)
+                    {
+                        _unitOfWork.Repository<PartialFileInfo>().Remove(cache.PartialFileInfo);
+                    }
+
+                    int completedEntities;
+                    try
+                    {
+                        completedEntities = await _unitOfWork.Complete(cancellationToken);
+                    }
+                    catch
+                    {
+                        RestoreIncompleteUploadState(file, previousFileStatus, cache);
+                        throw;
+                    }
+
+                    if (completedEntities <= 0)
+                    {
+                        RestoreIncompleteUploadState(file, previousFileStatus, cache);
+                        return Result.Failure("Problem during upload completion");
+                    }
+
+                    lock (cache.PartialFileInfo)
+                    {
+                        cache.IsJunk = true;
+                        cache.IsDirty = false;
+                        cache.FlushRetryRequired = false;
+                    }
+
+                    return Result.Success();
+                }
+                finally
+                {
+                    cache.PersistenceGate.Release();
+                }
             }
             finally
             {
@@ -362,42 +387,50 @@ namespace webFileSharingSystem.Core.Services
 
             if (!UserFileCache.TryGetValue(key, out var cache)) return Result.Failure("'PartialFileInfo' can not be found");
 
-            long bitmapVersion;
-            lock (cache.PartialFileInfo)
-            {
-                if (cache.IsJunk)
-                    return Result.Failure("'PartialFileInfo' can't be persisted file upload is complete");
-
-                bitmapVersion = cache.BitmapVersion;
-                _unitOfWork.Repository<PartialFileInfo>().Update(cache.PartialFileInfo);
-                cache.IsDirty = true;
-            }
-
-            int saveResult;
+            await cache.PersistenceGate.WaitAsync();
             try
             {
-                saveResult = await _unitOfWork.Complete();
-            }
-            catch (Exception)
-            {
+                long bitmapVersion;
                 lock (cache.PartialFileInfo)
+                {
+                    if (cache.IsJunk)
+                        return Result.Failure("'PartialFileInfo' can't be persisted file upload is complete");
+
+                    bitmapVersion = cache.BitmapVersion;
+                    _unitOfWork.Repository<PartialFileInfo>().Update(cache.PartialFileInfo);
                     cache.IsDirty = true;
+                }
 
-                throw;
-            }
+                int saveResult;
+                try
+                {
+                    saveResult = await _unitOfWork.Complete();
+                }
+                catch (Exception)
+                {
+                    lock (cache.PartialFileInfo)
+                        cache.IsDirty = true;
 
-            if (saveResult <= 0)
-            {
+                    throw;
+                }
+
+                if (saveResult <= 0)
+                {
+                    lock (cache.PartialFileInfo)
+                        cache.IsDirty = true;
+
+                    return Result.Failure("Could not persist 'PartialFileInfo'");
+                }
+
                 lock (cache.PartialFileInfo)
-                    cache.IsDirty = true;
+                    cache.IsDirty = cache.BitmapVersion != bitmapVersion || cache.FlushRetryRequired;
 
-                return Result.Failure("Could not persist 'PartialFileInfo'");
+                return Result.Success();
             }
-
-            lock (cache.PartialFileInfo)
-                cache.IsDirty = cache.BitmapVersion != bitmapVersion;
-
-            return Result.Success();
+            finally
+            {
+                cache.PersistenceGate.Release();
+            }
         }
 
         public void CancelFileUpload(int userId, int fileId)
@@ -406,7 +439,8 @@ namespace webFileSharingSystem.Core.Services
 
             if (UserFileCache.TryGetValue(key, out var userFileCacheValue))
             {
-                userFileCacheValue.IsJunk = true;
+                lock (userFileCacheValue.PartialFileInfo)
+                    userFileCacheValue.IsJunk = true;
             }
         }
 
@@ -586,31 +620,82 @@ namespace webFileSharingSystem.Core.Services
         internal static async Task SaveCacheData(IUnitOfWork unitOfWork, IFilePersistenceService filePersistenceService,
             CancellationToken cancellationToken)
         {
-            foreach (var cache in UserFileCache.Where(t => t.Value.IsDirty).Select(kvp => kvp.Value))
-            {
-                int[] uploadChunks;
-                lock (cache.PartialFileInfo)
+            var candidates = UserFileCache.Where(entry =>
                 {
-                    if (cache.IsJunk)
-                        continue;
+                    lock (entry.Value.PartialFileInfo)
+                        return entry.Value.IsDirty;
+                })
+                .Select(entry => entry.Value)
+                .ToArray();
+            var lockedCaches = new List<PartialFileInfoCache>();
+            var snapshots = new List<CacheFlushSnapshot>();
 
-                    unitOfWork.Repository<PartialFileInfo>().Update(cache.PartialFileInfo);
-                    cache.IsDirty = false;
+            try
+            {
+                foreach (var cache in candidates)
+                {
+                    await cache.PersistenceGate.WaitAsync(cancellationToken);
+                    lockedCaches.Add(cache);
 
-                    uploadChunks =
-                        cache.PartialFileInfo.PersistenceMap.GetAllIndexesWithValue(false,
+                    lock (cache.PartialFileInfo)
+                    {
+                        if (cache.IsJunk || !cache.IsDirty)
+                            continue;
+
+                        unitOfWork.Repository<PartialFileInfo>().Update(cache.PartialFileInfo);
+                        var uploadChunks = cache.PartialFileInfo.PersistenceMap.GetAllIndexesWithValue(false,
                             maxIndex: cache.PartialFileInfo.NumberOfChunks - 1);
+                        snapshots.Add(new CacheFlushSnapshot(cache, cache.BitmapVersion, uploadChunks));
+                    }
                 }
 
-                await filePersistenceService.CommitSavedChunks(cache.UserId, cache.FileGuid, uploadChunks, null, false, cancellationToken);
-            }
+                foreach (var snapshot in snapshots)
+                {
+                    await filePersistenceService.CommitSavedChunks(
+                        snapshot.Cache.UserId,
+                        snapshot.Cache.FileGuid,
+                        snapshot.UploadChunks,
+                        null,
+                        false,
+                        cancellationToken);
+                }
 
-            foreach (var toRemove in UserFileCache.Where(c => c.Value.IsJunk).Select(e => e.Key))
+                var savedEntities = await unitOfWork.Complete(cancellationToken);
+                if (snapshots.Count > 0 && savedEntities <= 0)
+                    throw new InvalidOperationException("Could not persist the upload cache");
+
+                foreach (var snapshot in snapshots)
+                {
+                    lock (snapshot.Cache.PartialFileInfo)
+                    {
+                        snapshot.Cache.FlushRetryRequired = false;
+                        snapshot.Cache.IsDirty = snapshot.Cache.BitmapVersion != snapshot.BitmapVersion;
+                    }
+                }
+
+                foreach (var toRemove in UserFileCache.Where(entry => entry.Value.IsJunk).Select(entry => entry.Key))
+                {
+                    UserFileCache.TryRemove(toRemove);
+                }
+            }
+            catch
             {
-                UserFileCache.TryRemove(toRemove);
-            }
+                foreach (var cache in lockedCaches)
+                {
+                    lock (cache.PartialFileInfo)
+                    {
+                        if (!cache.IsJunk && cache.IsDirty)
+                            cache.FlushRetryRequired = true;
+                    }
+                }
 
-            await unitOfWork.Complete(cancellationToken);
+                throw;
+            }
+            finally
+            {
+                for (var index = lockedCaches.Count - 1; index >= 0; index--)
+                    lockedCaches[index].PersistenceGate.Release();
+            }
         }
 
         private class PartialFileInfoCache
@@ -624,11 +709,18 @@ namespace webFileSharingSystem.Core.Services
 
             public bool IsDirty { get; set; }
             public bool IsJunk { get; set; }
+            public bool FlushRetryRequired { get; set; }
             public long BitmapVersion { get; set; }
             public int UserId { get; set; }
             public Guid FileGuid { get; set; }
             public PartialFileInfo PartialFileInfo { get; set; }
+            public SemaphoreSlim PersistenceGate { get; } = new(1, 1);
         }
+
+        private sealed record CacheFlushSnapshot(
+            PartialFileInfoCache Cache,
+            long BitmapVersion,
+            int[] UploadChunks);
 
         private class PartialFileInfoCacheDictionary : IEnumerable<KeyValuePair<(int userId, int fileId), PartialFileInfoCache>>
         {
