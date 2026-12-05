@@ -235,18 +235,38 @@ namespace webFileSharingSystem.Core.Services
                 await _filePersistenceService.CommitSavedChunks(userId, partialFileInfoCache.FileGuid, allChunks, file.MimeType, true,
                     cancellationToken);
 
+                var previousFileStatus = file.FileStatus;
                 file.FileStatus = FileStatus.Completed;
 
                 _unitOfWork.Repository<File>().Update(file);
 
                 lock (partialFileInfoCache.PartialFileInfo)
                 {
-                    partialFileInfoCache.IsJunk = true;
-                    partialFileInfoCache.IsDirty = false;
                     _unitOfWork.Repository<PartialFileInfo>().Remove(partialFileInfoCache.PartialFileInfo);
                 }
 
-                await _unitOfWork.Complete(cancellationToken);
+                int completedEntities;
+                try
+                {
+                    completedEntities = await _unitOfWork.Complete(cancellationToken);
+                }
+                catch
+                {
+                    RestoreIncompleteUploadState(file, previousFileStatus, partialFileInfoCache);
+                    throw;
+                }
+
+                if (completedEntities <= 0)
+                {
+                    RestoreIncompleteUploadState(file, previousFileStatus, partialFileInfoCache);
+                    return Result.Failure("Problem during upload completion");
+                }
+
+                lock (partialFileInfoCache.PartialFileInfo)
+                {
+                    partialFileInfoCache.IsJunk = true;
+                    partialFileInfoCache.IsDirty = false;
+                }
 
                 return Result.Success();
             }
@@ -254,6 +274,20 @@ namespace webFileSharingSystem.Core.Services
             {
                 completionLock.Release();
                 CompletionLocks.TryRemove(fileId, out _);
+            }
+        }
+
+        private void RestoreIncompleteUploadState(File file, FileStatus previousFileStatus,
+            PartialFileInfoCache partialFileInfoCache)
+        {
+            file.FileStatus = previousFileStatus;
+            _unitOfWork.Repository<File>().Update(file);
+            _unitOfWork.Repository<PartialFileInfo>().Update(partialFileInfoCache.PartialFileInfo);
+
+            lock (partialFileInfoCache.PartialFileInfo)
+            {
+                partialFileInfoCache.IsJunk = false;
+                partialFileInfoCache.IsDirty = true;
             }
         }
 
