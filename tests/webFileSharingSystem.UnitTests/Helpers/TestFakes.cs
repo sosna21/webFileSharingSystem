@@ -23,6 +23,12 @@ namespace webFileSharingSystem.UnitTests.Helpers
             _customQueriesRepository = new FakeCustomQueriesRepository(fileRepo);
         }
 
+        public FileAccessMode? SharedFileAccessMode
+        {
+            get => _customQueriesRepository.SharedFileAccessMode;
+            set => _customQueriesRepository.SharedFileAccessMode = value;
+        }
+
         public ICustomQueriesRepository CustomQueriesRepository() => _customQueriesRepository;
 
         public IRepository<TEntity> Repository<TEntity>() where TEntity : BaseEntity
@@ -222,6 +228,8 @@ namespace webFileSharingSystem.UnitTests.Helpers
             _fileRepository = fileRepository;
         }
 
+        public FileAccessMode? SharedFileAccessMode { get; set; }
+
         public Task<IEnumerable<FilePathPart>> FindPathToAllParentsForUserFile(int fileId, CancellationToken cancellationToken = default)
         {
             return Task.FromResult<IEnumerable<FilePathPart>>(Array.Empty<FilePathPart>());
@@ -258,7 +266,7 @@ namespace webFileSharingSystem.UnitTests.Helpers
 
         public Task<FileAccessMode?> GetSharedFileAccessMode(int fileId, int userId, CancellationToken cancellationToken = default)
         {
-            return Task.FromResult<FileAccessMode?>(null);
+            return Task.FromResult(SharedFileAccessMode);
         }
 
         public Task<List<File>> GetListOfAllParentsAsFiles(int parentId, CancellationToken cancellationToken = default)
