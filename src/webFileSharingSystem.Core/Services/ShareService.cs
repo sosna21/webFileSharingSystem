@@ -37,6 +37,8 @@ namespace webFileSharingSystem.Core.Services
 
             var fileToShare = await _unitOfWork.Repository<File>().FindByIdAsync(fileId, cancellationToken);
             if (fileToShare is null) return (Result.Failure(OperationResult.BadRequest, "File doesn't exist or you do not have access"), null);
+            if (fileToShare.UserId != currentUserId)
+                return (Result.Failure(OperationResult.Unauthorized, "You are not authorized to share this file"), null);
 
             var shareKey = (fileId, applicationUser.Id);
             var shareLock = ShareLocks.GetOrAdd(shareKey, _ => new SemaphoreSlim(1, 1));
