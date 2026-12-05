@@ -138,6 +138,127 @@ namespace webFileSharingSystem.UnitTests.Services
             await AssertUploadedPhotoAsync(data, png, "image/png");
         }
 
+        [Fact]
+        public async Task UploadPhotoAsync_WhenFirstSavePartiallyWritesAndThrows_CleansFileAndLeavesMetadataUnset()
+        {
+            var data = CreateTestData(withExistingPhoto: false);
+            data.Persistence.SaveBehavior = SaveFailureMode.WritePartiallyThenThrow;
+
+            var result = await UploadAsync(data, PngSignature, "image/png");
+
+            AssertSaveFailure(result);
+            Assert.Equal(PhotoMetadataSnapshot.From(data.User), data.UnitOfWork.PersistedPhotoMetadata);
+            Assert.Null(data.User.PhotoFileGuid);
+            Assert.Null(data.User.PhotoAccessId);
+            Assert.Null(data.User.PhotoMimeType);
+            Assert.Null(data.User.PhotoSize);
+            Assert.Null(data.User.PhotoUpdatedAt);
+            Assert.NotNull(data.Persistence.LastSavedPhotoGuid);
+            Assert.Empty(data.Persistence.PhotoGuids);
+        }
+
+        [Fact]
+        public async Task UploadPhotoAsync_WhenReplacementSaveFails_PreservesExistingMetadataAndPhoto()
+        {
+            var data = CreateTestData();
+            data.Persistence.SaveBehavior = SaveFailureMode.ThrowBeforeWrite;
+
+            var result = await UploadAsync(data, PngSignature, "image/png");
+
+            AssertSaveFailure(result);
+            await AssertExistingPhotoUnchangedAsync(data);
+        }
+
+        [Fact]
+        public async Task UploadPhotoAsync_WhenMetadataCommitFails_CleansNewPhotoAndPreservesExistingMetadata()
+        {
+            var data = CreateTestData();
+            data.UnitOfWork.CompleteResult = 0;
+
+            var result = await UploadAsync(data, PngSignature, "image/png");
+
+            AssertSaveFailure(result);
+            await AssertExistingPhotoUnchangedAsync(data);
+        }
+
+        [Fact]
+        public async Task UploadPhotoAsync_WhenDeletingOldPhotoFailsAfterCommit_ReturnsSuccessAndKeepsNewPhoto()
+        {
+            var data = CreateTestData();
+            var oldPhotoGuid = data.InitialPhotoGuid!.Value;
+            data.Persistence.ThrowOnDeletePhotoGuid = oldPhotoGuid;
+
+            var result = await UploadAsync(data, PngSignature, "image/png");
+
+            Assert.True(result.Succeeded);
+            Assert.NotEqual(oldPhotoGuid, data.User.PhotoFileGuid);
+            Assert.Equal("image/png", data.User.PhotoMimeType);
+            Assert.Equal((ulong)PngSignature.Length, data.User.PhotoSize);
+            Assert.NotEqual(data.InitialPhotoAccessId, data.User.PhotoAccessId);
+            Assert.NotNull(data.User.PhotoUpdatedAt);
+            Assert.Equal(PhotoMetadataSnapshot.From(data.User), data.UnitOfWork.PersistedPhotoMetadata);
+
+            var newPhotoGuid = Assert.IsType<Guid>(data.User.PhotoFileGuid);
+            Assert.Contains(oldPhotoGuid, data.Persistence.PhotoGuids);
+            Assert.Contains(newPhotoGuid, data.Persistence.PhotoGuids);
+            Assert.Equal(ExistingPhotoContent, data.Persistence.GetStoredContent(oldPhotoGuid));
+            Assert.Equal(PngSignature, data.Persistence.GetStoredContent(newPhotoGuid));
+
+            var (readResult, photo) = await data.Service.GetPhotoAsync(
+                data.User.Id,
+                TestContext.Current.CancellationToken);
+            Assert.True(readResult.Succeeded);
+            Assert.NotNull(photo);
+            Assert.Equal("image/png", photo!.ContentType);
+            await using var content = photo.Content;
+            Assert.Equal(PngSignature, await ReadAllBytesAsync(content));
+        }
+
+        [Fact]
+        public async Task UploadPhotoAsync_WhenPartialSaveCleanupFails_ReturnsFailureAndKeepsRemainingPartialFile()
+        {
+            var data = CreateTestData(withExistingPhoto: false);
+            data.Persistence.SaveBehavior = SaveFailureMode.WritePartiallyThenThrow;
+            data.Persistence.ThrowOnDeleteOfLastSavedPhoto = true;
+
+            var result = await UploadAsync(data, PngSignature, "image/png");
+
+            AssertSaveFailure(result);
+            Assert.Null(data.User.PhotoFileGuid);
+            Assert.Null(data.User.PhotoAccessId);
+            Assert.Null(data.User.PhotoMimeType);
+            Assert.Null(data.User.PhotoSize);
+            Assert.Null(data.User.PhotoUpdatedAt);
+            Assert.Equal(PhotoMetadataSnapshot.From(data.User), data.UnitOfWork.PersistedPhotoMetadata);
+
+            var partialPhotoGuid = Assert.IsType<Guid>(data.Persistence.LastSavedPhotoGuid);
+            Assert.Equal(new[] { partialPhotoGuid }, data.Persistence.PhotoGuids);
+            var partialContent = data.Persistence.GetStoredContent(partialPhotoGuid);
+            Assert.NotEmpty(partialContent);
+            Assert.NotEqual(PngSignature, partialContent);
+        }
+
+        [Fact]
+        public async Task UploadPhotoAsync_WhenCommitAndNewPhotoCleanupFail_ReturnsFailureAndPreservesOldPhoto()
+        {
+            var data = CreateTestData();
+            data.UnitOfWork.CompleteResult = 0;
+            data.Persistence.ThrowOnDeleteOfLastSavedPhoto = true;
+
+            var result = await UploadAsync(data, PngSignature, "image/png");
+
+            AssertSaveFailure(result);
+            Assert.Equal(data.InitialMetadata, PhotoMetadataSnapshot.From(data.User));
+            Assert.Equal(data.InitialMetadata, data.UnitOfWork.PersistedPhotoMetadata);
+
+            var oldPhotoGuid = Assert.IsType<Guid>(data.InitialPhotoGuid);
+            Assert.Contains(oldPhotoGuid, data.Persistence.PhotoGuids);
+            Assert.Equal(ExistingPhotoContent, data.Persistence.GetStoredContent(oldPhotoGuid));
+            var unremovedNewPhotoGuid = Assert.IsType<Guid>(data.Persistence.LastSavedPhotoGuid);
+            Assert.Contains(unremovedNewPhotoGuid, data.Persistence.PhotoGuids);
+            Assert.Equal(PngSignature, data.Persistence.GetStoredContent(unremovedNewPhotoGuid));
+        }
+
         private static async Task<Result> UploadAsync(
             TestData data,
             byte[] content,
@@ -156,13 +277,23 @@ namespace webFileSharingSystem.UnitTests.Services
         private static async Task AssertRejectedUploadPreservesExistingPhotoAsync(TestData data, Result result)
         {
             Assert.False(result.Succeeded);
-            Assert.Equal(data.InitialPhotoGuid, data.User.PhotoFileGuid);
-            Assert.Equal(data.InitialPhotoAccessId, data.User.PhotoAccessId);
-            Assert.Equal("image/jpeg", data.User.PhotoMimeType);
-            Assert.Equal((ulong)ExistingPhotoContent.Length, data.User.PhotoSize);
-            Assert.Equal(data.InitialPhotoUpdatedAt, data.User.PhotoUpdatedAt);
+            await AssertExistingPhotoUnchangedAsync(data);
+        }
 
-            Assert.Equal(new[] { data.InitialPhotoGuid }, data.Persistence.PhotoGuids);
+        private static void AssertSaveFailure(Result result)
+        {
+            Assert.False(result.Succeeded);
+            Assert.Contains("Unable to save profile photo", result.Errors);
+        }
+
+        private static async Task AssertExistingPhotoUnchangedAsync(TestData data)
+        {
+            Assert.Equal(data.InitialMetadata, PhotoMetadataSnapshot.From(data.User));
+            Assert.Equal(data.InitialMetadata, data.UnitOfWork.PersistedPhotoMetadata);
+            var initialPhotoGuid = Assert.IsType<Guid>(data.InitialPhotoGuid);
+            Assert.Equal(new[] { initialPhotoGuid }, data.Persistence.PhotoGuids);
+            Assert.Equal(ExistingPhotoContent, data.Persistence.GetStoredContent(initialPhotoGuid));
+
             var (readResult, photo) = await data.Service.GetPhotoAsync(
                 data.User.Id,
                 TestContext.Current.CancellationToken);
@@ -181,7 +312,8 @@ namespace webFileSharingSystem.UnitTests.Services
             Assert.NotNull(data.User.PhotoUpdatedAt);
 
             var photoGuid = Assert.IsType<Guid>(data.User.PhotoFileGuid);
-            Assert.DoesNotContain(data.InitialPhotoGuid, data.Persistence.PhotoGuids);
+            if (data.InitialPhotoGuid.HasValue)
+                Assert.DoesNotContain(data.InitialPhotoGuid.Value, data.Persistence.PhotoGuids);
             Assert.Equal(new[] { photoGuid }, data.Persistence.PhotoGuids);
 
             var (readResult, photo) = await data.Service.GetPhotoAsync(
@@ -211,45 +343,110 @@ namespace webFileSharingSystem.UnitTests.Services
             return content;
         }
 
-        private static TestData CreateTestData(long configuredMaximum = 0)
+        private static TestData CreateTestData(long configuredMaximum = 0, bool withExistingPhoto = true)
         {
-            var unitOfWork = new FakeUnitOfWork();
+            var unitOfWork = new ProfilePhotoUnitOfWork();
             var user = new ApplicationUser("photo-user", null, "photo-user-identity");
-            unitOfWork.GetRepository<ApplicationUser>().Add(user);
 
-            var initialPhotoGuid = Guid.NewGuid();
-            var initialPhotoAccessId = Guid.NewGuid();
-            var initialPhotoUpdatedAt = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-            user.PhotoFileGuid = initialPhotoGuid;
-            user.PhotoAccessId = initialPhotoAccessId;
-            user.PhotoMimeType = "image/jpeg";
-            user.PhotoSize = (ulong)ExistingPhotoContent.Length;
-            user.PhotoUpdatedAt = initialPhotoUpdatedAt;
+            Guid? initialPhotoGuid = null;
+            Guid? initialPhotoAccessId = null;
+            if (withExistingPhoto)
+            {
+                initialPhotoGuid = Guid.NewGuid();
+                initialPhotoAccessId = Guid.NewGuid();
+                user.PhotoFileGuid = initialPhotoGuid;
+                user.PhotoAccessId = initialPhotoAccessId;
+                user.PhotoMimeType = "image/jpeg";
+                user.PhotoSize = (ulong)ExistingPhotoContent.Length;
+                user.PhotoUpdatedAt = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            }
+
+            unitOfWork.AddUser(user);
+            var initialMetadata = PhotoMetadataSnapshot.From(user);
 
             var persistence = new InMemoryProfilePhotoPersistenceService();
-            persistence.Seed(initialPhotoGuid, ExistingPhotoContent);
+            if (initialPhotoGuid.HasValue)
+                persistence.Seed(initialPhotoGuid.Value, ExistingPhotoContent);
             var service = new ProfilePhotoService(
                 unitOfWork,
                 persistence,
                 Options.Create(new StorageSettings { ProfilePhotoMaxSizeBytes = configuredMaximum }));
 
-            return new TestData(user, initialPhotoGuid, initialPhotoAccessId, initialPhotoUpdatedAt, persistence, service);
+            return new TestData(user, initialPhotoGuid, initialPhotoAccessId, initialMetadata, unitOfWork, persistence, service);
         }
 
         private sealed class TestData(
             ApplicationUser user,
-            Guid initialPhotoGuid,
-            Guid initialPhotoAccessId,
-            DateTime initialPhotoUpdatedAt,
+            Guid? initialPhotoGuid,
+            Guid? initialPhotoAccessId,
+            PhotoMetadataSnapshot initialMetadata,
+            ProfilePhotoUnitOfWork unitOfWork,
             InMemoryProfilePhotoPersistenceService persistence,
             ProfilePhotoService service)
         {
             public ApplicationUser User { get; } = user;
-            public Guid InitialPhotoGuid { get; } = initialPhotoGuid;
-            public Guid InitialPhotoAccessId { get; } = initialPhotoAccessId;
-            public DateTime InitialPhotoUpdatedAt { get; } = initialPhotoUpdatedAt;
+            public Guid? InitialPhotoGuid { get; } = initialPhotoGuid;
+            public Guid? InitialPhotoAccessId { get; } = initialPhotoAccessId;
+            public PhotoMetadataSnapshot InitialMetadata { get; } = initialMetadata;
+            public ProfilePhotoUnitOfWork UnitOfWork { get; } = unitOfWork;
             public InMemoryProfilePhotoPersistenceService Persistence { get; } = persistence;
             public ProfilePhotoService Service { get; } = service;
+        }
+
+        private sealed record PhotoMetadataSnapshot(
+            Guid? PhotoFileGuid,
+            Guid? PhotoAccessId,
+            string? PhotoMimeType,
+            ulong? PhotoSize,
+            DateTime? PhotoUpdatedAt)
+        {
+            public static PhotoMetadataSnapshot From(ApplicationUser user)
+            {
+                return new PhotoMetadataSnapshot(
+                    user.PhotoFileGuid,
+                    user.PhotoAccessId,
+                    user.PhotoMimeType,
+                    user.PhotoSize,
+                    user.PhotoUpdatedAt);
+            }
+        }
+
+        private sealed class ProfilePhotoUnitOfWork : IUnitOfWork
+        {
+            private readonly FakeUnitOfWork _inner = new();
+            private ApplicationUser? _user;
+
+            public int CompleteResult { get; set; } = 1;
+            public PhotoMetadataSnapshot? PersistedPhotoMetadata { get; private set; }
+
+            public void AddUser(ApplicationUser user)
+            {
+                _inner.GetRepository<ApplicationUser>().Add(user);
+                _user = user;
+                PersistedPhotoMetadata = PhotoMetadataSnapshot.From(user);
+            }
+
+            public ICustomQueriesRepository CustomQueriesRepository() => _inner.CustomQueriesRepository();
+
+            public IRepository<TEntity> Repository<TEntity>() where TEntity : BaseEntity
+            {
+                return _inner.Repository<TEntity>();
+            }
+
+            public Task<int> Complete(CancellationToken cancellationToken = default)
+            {
+                if (CompleteResult > 0 && _user is not null)
+                    PersistedPhotoMetadata = PhotoMetadataSnapshot.From(_user);
+
+                return Task.FromResult(CompleteResult);
+            }
+        }
+
+        private enum SaveFailureMode
+        {
+            None,
+            ThrowBeforeWrite,
+            WritePartiallyThenThrow
         }
 
         private sealed class InMemoryProfilePhotoPersistenceService : IProfilePhotoPersistenceService
@@ -257,17 +454,38 @@ namespace webFileSharingSystem.UnitTests.Services
             private readonly Dictionary<Guid, byte[]> _photos = new();
 
             public IReadOnlyCollection<Guid> PhotoGuids => _photos.Keys.ToArray();
+            public SaveFailureMode SaveBehavior { get; set; }
+            public Guid? LastSavedPhotoGuid { get; private set; }
+            public Guid? ThrowOnDeletePhotoGuid { get; set; }
+            public bool ThrowOnDeleteOfLastSavedPhoto { get; set; }
 
             public void Seed(Guid photoGuid, byte[] content)
             {
                 _photos.Add(photoGuid, content.ToArray());
             }
 
+            public byte[] GetStoredContent(Guid photoGuid)
+            {
+                return _photos[photoGuid].ToArray();
+            }
+
             public async Task SavePhoto(int userId, Guid photoGuid, Stream data, CancellationToken cancellationToken = default)
             {
+                LastSavedPhotoGuid = photoGuid;
+                if (SaveBehavior == SaveFailureMode.ThrowBeforeWrite)
+                    throw new IOException("Simulated photo save failure before writing");
+
                 await using var buffer = new MemoryStream();
                 await data.CopyToAsync(buffer, cancellationToken);
-                _photos[photoGuid] = buffer.ToArray();
+                var content = buffer.ToArray();
+                if (SaveBehavior == SaveFailureMode.WritePartiallyThenThrow)
+                {
+                    var partialLength = Math.Max(1, content.Length / 2);
+                    _photos[photoGuid] = content[..partialLength];
+                    throw new IOException("Simulated photo save failure after a partial write");
+                }
+
+                _photos[photoGuid] = content;
             }
 
             public Task<Stream> GetPhotoStream(int userId, Guid photoGuid, CancellationToken cancellationToken = default)
@@ -280,6 +498,12 @@ namespace webFileSharingSystem.UnitTests.Services
 
             public Task DeletePhoto(int userId, Guid photoGuid)
             {
+                if (photoGuid == ThrowOnDeletePhotoGuid ||
+                    (ThrowOnDeleteOfLastSavedPhoto && photoGuid == LastSavedPhotoGuid))
+                {
+                    throw new IOException("Simulated photo delete failure");
+                }
+
                 _photos.Remove(photoGuid);
                 return Task.CompletedTask;
             }

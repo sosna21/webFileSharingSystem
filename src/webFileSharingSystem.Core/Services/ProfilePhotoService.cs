@@ -76,39 +76,65 @@ namespace webFileSharingSystem.Core.Services
                 }
 
                 var previousPhotoGuid = user.PhotoFileGuid;
+                var previousPhotoAccessId = user.PhotoAccessId;
+                var previousPhotoMimeType = user.PhotoMimeType;
+                var previousPhotoSize = user.PhotoSize;
+                var previousPhotoUpdatedAt = user.PhotoUpdatedAt;
                 var newPhotoGuid = Guid.NewGuid();
                 photoBuffer.Position = 0;
 
                 try
                 {
                     await _profilePhotoPersistenceService.SavePhoto(userId, newPhotoGuid, photoBuffer, cancellationToken);
+                }
+                catch (Exception)
+                {
+                    await TryDeletePhotoAsync(userId, newPhotoGuid);
+                    return Result.Failure("Unable to save profile photo");
+                }
 
-                    user.PhotoFileGuid = newPhotoGuid;
-                    user.PhotoAccessId = Guid.NewGuid();
-                    user.PhotoMimeType = signatureValidation.DetectedMimeType;
-                    user.PhotoSize = (ulong)contentLength;
-                    user.PhotoUpdatedAt = DateTime.UtcNow;
+                user.PhotoFileGuid = newPhotoGuid;
+                user.PhotoAccessId = Guid.NewGuid();
+                user.PhotoMimeType = signatureValidation.DetectedMimeType;
+                user.PhotoSize = (ulong)contentLength;
+                user.PhotoUpdatedAt = DateTime.UtcNow;
 
+                try
+                {
                     _unitOfWork.Repository<ApplicationUser>().Update(user);
 
                     if (await _unitOfWork.Complete(cancellationToken) <= 0)
                     {
-                        await _profilePhotoPersistenceService.DeletePhoto(userId, newPhotoGuid);
+                        RestorePreviousPhotoMetadata(
+                            user,
+                            previousPhotoGuid,
+                            previousPhotoAccessId,
+                            previousPhotoMimeType,
+                            previousPhotoSize,
+                            previousPhotoUpdatedAt);
+                        await TryDeletePhotoAsync(userId, newPhotoGuid);
                         return Result.Failure("Unable to save profile photo");
                     }
-
-                    if (previousPhotoGuid.HasValue && previousPhotoGuid.Value != newPhotoGuid)
-                    {
-                        await _profilePhotoPersistenceService.DeletePhoto(userId, previousPhotoGuid.Value);
-                    }
-
-                    return Result.Success();
                 }
                 catch (Exception)
                 {
-                    await _profilePhotoPersistenceService.DeletePhoto(userId, newPhotoGuid);
+                    RestorePreviousPhotoMetadata(
+                        user,
+                        previousPhotoGuid,
+                        previousPhotoAccessId,
+                        previousPhotoMimeType,
+                        previousPhotoSize,
+                        previousPhotoUpdatedAt);
+                    await TryDeletePhotoAsync(userId, newPhotoGuid);
                     return Result.Failure("Unable to save profile photo");
                 }
+
+                if (previousPhotoGuid.HasValue && previousPhotoGuid.Value != newPhotoGuid)
+                {
+                    await TryDeletePhotoAsync(userId, previousPhotoGuid.Value);
+                }
+
+                return Result.Success();
             }
             finally
             {
@@ -202,6 +228,33 @@ namespace webFileSharingSystem.Core.Services
                 userLock.Release();
                 UserPhotoLocks.TryRemove(userId, out _);
             }
+        }
+
+        private async Task TryDeletePhotoAsync(int userId, Guid photoGuid)
+        {
+            try
+            {
+                await _profilePhotoPersistenceService.DeletePhoto(userId, photoGuid);
+            }
+            catch (Exception)
+            {
+                // Cleanup is best-effort and must not replace the primary upload outcome.
+            }
+        }
+
+        private static void RestorePreviousPhotoMetadata(
+            ApplicationUser user,
+            Guid? photoFileGuid,
+            Guid? photoAccessId,
+            string? photoMimeType,
+            ulong? photoSize,
+            DateTime? photoUpdatedAt)
+        {
+            user.PhotoFileGuid = photoFileGuid;
+            user.PhotoAccessId = photoAccessId;
+            user.PhotoMimeType = photoMimeType;
+            user.PhotoSize = photoSize;
+            user.PhotoUpdatedAt = photoUpdatedAt;
         }
 
         private static (Result Result, string DetectedMimeType) ValidateImageSignature(ReadOnlySpan<byte> content)
