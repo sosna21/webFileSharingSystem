@@ -101,6 +101,56 @@ namespace webFileSharingSystem.UnitTests.Services
         }
 
         [Fact]
+        public async Task AddShareAsync_WhenExpiryIsWithinSafetyWindow_IsRejectedWithoutChangingExistingShare()
+        {
+            var data = CreateTestData();
+            var existingShareExpiry = DateTime.UtcNow.AddDays(1);
+            var existingShare = data.AddShare(validUntil: existingShareExpiry);
+            var service = new ShareService(data.UnitOfWork);
+
+            var (result, share) = await service.AddShareAsync(
+                data.File.Id,
+                data.Recipient.UserName!,
+                ShareAccessMode.FullAccess,
+                DateTime.UtcNow.AddSeconds(30),
+                data.Owner.Id,
+                CurrentCancellationToken);
+
+            Assert.False(result.Succeeded);
+            Assert.Equal(OperationResult.BadRequest, result.Status);
+            Assert.Null(share);
+            Assert.Same(existingShare, Assert.Single(data.Shares.Items));
+            Assert.Equal(ShareAccessMode.ReadOnly, existingShare.AccessMode);
+            Assert.Equal(existingShareExpiry, existingShare.ValidUntil);
+            Assert.Null(existingShare.RevokedAt);
+        }
+
+        [Fact]
+        public async Task AddShareAsync_WhenActiveShareAlreadyExists_IsRejectedWithoutChangingExistingShare()
+        {
+            var data = CreateTestData();
+            var existingShareExpiry = DateTime.UtcNow.AddDays(1);
+            var existingShare = data.AddShare(validUntil: existingShareExpiry);
+            var service = new ShareService(data.UnitOfWork);
+
+            var (result, share) = await service.AddShareAsync(
+                data.File.Id,
+                data.Recipient.UserName!,
+                ShareAccessMode.FullAccess,
+                DateTime.UtcNow.AddDays(2),
+                data.Owner.Id,
+                CurrentCancellationToken);
+
+            Assert.False(result.Succeeded);
+            Assert.Equal(OperationResult.BadRequest, result.Status);
+            Assert.Null(share);
+            Assert.Same(existingShare, Assert.Single(data.Shares.Items));
+            Assert.Equal(ShareAccessMode.ReadOnly, existingShare.AccessMode);
+            Assert.Equal(existingShareExpiry, existingShare.ValidUntil);
+            Assert.Null(existingShare.RevokedAt);
+        }
+
+        [Fact]
         public async Task AddShareAsync_WhenSharingWithSelf_IsRejected()
         {
             var data = CreateTestData();
@@ -159,6 +209,72 @@ namespace webFileSharingSystem.UnitTests.Services
             Assert.Same(share, updatedShare);
             Assert.Equal(ShareAccessMode.FullAccess, share.AccessMode);
             Assert.Equal(updatedValidUntil, share.ValidUntil);
+        }
+
+        [Fact]
+        public async Task UpdateShareAsync_WhenExpiryIsWithinSafetyWindow_IsRejectedWithoutChangingShare()
+        {
+            var data = CreateTestData();
+            var originalValidUntil = DateTime.UtcNow.AddDays(1);
+            var share = data.AddShare(validUntil: originalValidUntil);
+            var service = new ShareService(data.UnitOfWork);
+
+            var (result, updatedShare) = await service.UpdateShareAsync(
+                share.Id,
+                ShareAccessMode.FullAccess,
+                DateTime.UtcNow.AddSeconds(30),
+                data.Creator.Id,
+                CurrentCancellationToken);
+
+            Assert.False(result.Succeeded);
+            Assert.Equal(OperationResult.BadRequest, result.Status);
+            Assert.Null(updatedShare);
+            Assert.Equal(ShareAccessMode.ReadOnly, share.AccessMode);
+            Assert.Equal(originalValidUntil, share.ValidUntil);
+            Assert.Null(share.RevokedAt);
+        }
+
+        [Fact]
+        public async Task UpdateShareAsync_WhenUnrevokedShareHasExpired_CreatorCanRenewIt()
+        {
+            var data = CreateTestData();
+            var renewedValidUntil = DateTime.UtcNow.AddDays(2);
+            var share = data.AddShare(validUntil: DateTime.UtcNow.AddDays(-1));
+            var service = new ShareService(data.UnitOfWork);
+
+            var (result, updatedShare) = await service.UpdateShareAsync(
+                share.Id,
+                ShareAccessMode.FullAccess,
+                renewedValidUntil,
+                data.Creator.Id,
+                CurrentCancellationToken);
+
+            Assert.True(result.Succeeded);
+            Assert.Same(share, updatedShare);
+            Assert.Equal(ShareAccessMode.FullAccess, share.AccessMode);
+            Assert.Equal(renewedValidUntil, share.ValidUntil);
+            Assert.Null(share.RevokedAt);
+        }
+
+        [Fact]
+        public async Task UpdateShareAsync_WhenUnrevokedShareHasExpired_CreatorCanMakeItNonExpiring()
+        {
+            var data = CreateTestData();
+            var share = data.AddShare(validUntil: DateTime.UtcNow.AddDays(-1));
+            var service = new ShareService(data.UnitOfWork);
+
+            var (result, updatedShare) = await service.UpdateShareAsync(
+                share.Id,
+                ShareAccessMode.FullAccess,
+                null,
+                data.Creator.Id,
+                CurrentCancellationToken);
+
+            Assert.True(result.Succeeded);
+            Assert.Same(share, updatedShare);
+            Assert.Equal(ShareAccessMode.FullAccess, share.AccessMode);
+            Assert.Null(share.ValidUntil);
+            Assert.Null(share.RevokedAt);
         }
 
         [Theory]
