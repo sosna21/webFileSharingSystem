@@ -402,6 +402,9 @@ namespace webFileSharingSystem.Core.Services
             var targetUserId = userId;
             var enumeratedFileIds = fileIds.ToArray();
 
+            if (enumeratedFileIds.Length == 0)
+                return (Result.Failure(OperationResult.BadRequest, "No file IDs provided"), null);
+
             if (targetParentId is not null)
             {
                 var targetDirectory = await _unitOfWork.Repository<File>().FindByIdAsync(targetParentId.Value, cancellationToken);
@@ -541,7 +544,7 @@ namespace webFileSharingSystem.Core.Services
             }
 
             var result = await _unitOfWork.Complete(cancellationToken);
-            return result > 0 || resultFileCtxList.Count > 0
+            return result > 0
                 ? (Result.Success<OperationResult>(), resultFileCtxList)
                 : (Result.Failure(OperationResult.Exception, "Problem with coping some files"), null);
         }
