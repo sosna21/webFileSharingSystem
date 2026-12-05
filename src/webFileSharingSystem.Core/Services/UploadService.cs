@@ -118,42 +118,77 @@ namespace webFileSharingSystem.Core.Services
                 targetUser.UsedSpace += file.Size;
                 _unitOfWork.Repository<ApplicationUser>().Update(targetUser);
 
-                if (await _unitOfWork.Complete(cancellationToken) <= 0)
-                    return (Result.Failure("Problem during upload initialization"), null);
+                async Task<Exception?> TryDeleteInitializedStorageAsync()
+                {
+                    try
+                    {
+                        await _filePersistenceService.DeleteExistingFile(userId, fileGuidId);
+                        return null;
+                    }
+                    catch (Exception exception)
+                    {
+                        return exception;
+                    }
+                }
+
+                Result InitializationFailure(Exception? cleanupException) =>
+                    cleanupException is null
+                        ? Result.Failure("Problem during upload initialization")
+                        : Result.Failure(
+                            "Problem during upload initialization",
+                            $"Storage cleanup failed: {cleanupException.Message}");
 
                 try
                 {
                     await _filePersistenceService.GenerateNewFile(userId, fileGuidId);
-                    //TODO What if given key already exists in the cache? 
-                    if (partialFileInfo is not null)
-                        UserFileCache[(userId, file.Id)] = new PartialFileInfoCache(userId, fileGuidId, partialFileInfo);
-
-                    SharedFileSqlRow? sharedFile = null;
-                    if (!isOwnFile)
-                    {
-                        sharedFile = await _unitOfWork.CustomQueriesRepository().GetSharedFileById(userId, file.Id, cancellationToken);
-                    }
-
-                    var ctx = new FileOperationContext
-                    {
-                        IsOwnFile = isOwnFile,
-                        File = file,
-
-                        // only if shared
-                        AccessMode = sharedFile?.AccessMode,
-                        ValidUntil = sharedFile?.ValidUntil,
-                        SharedUserName = sharedFile?.SharedUserName,
-                        SharedUserPhotoAccessId = sharedFile?.SharedUserPhotoAccessId,
-                        IsInherited = sharedFile?.IsInherited
-                    };
-
-                    return (Result.Success(), ctx);
                 }
                 catch
                 {
-                    await _filePersistenceService.DeleteExistingFile(userId, fileGuidId);
-                    return (Result.Failure("Problem during upload initialization"), null);
+                    var cleanupException = await TryDeleteInitializedStorageAsync();
+                    return (InitializationFailure(cleanupException), null);
                 }
+
+                try
+                {
+                    if (await _unitOfWork.Complete(cancellationToken) <= 0)
+                    {
+                        var cleanupException = await TryDeleteInitializedStorageAsync();
+                        return (InitializationFailure(cleanupException), null);
+                    }
+                }
+                catch (Exception commitException)
+                {
+                    var cleanupException = await TryDeleteInitializedStorageAsync();
+                    if (cleanupException is not null)
+                        commitException.Data["StorageCleanupFailure"] = cleanupException;
+                    throw;
+                }
+
+                //TODO What if given key already exists in the cache?
+                if (partialFileInfo is not null)
+                    UserFileCache[(userId, file.Id)] = new PartialFileInfoCache(userId, fileGuidId, partialFileInfo);
+
+                SharedFileSqlRow? sharedFile = null;
+                if (!isOwnFile)
+                {
+                    sharedFile = await _unitOfWork.CustomQueriesRepository()
+                        .GetSharedFileById(userId, file.Id, cancellationToken);
+                }
+
+                var ctx = new FileOperationContext
+                {
+                    IsOwnFile = isOwnFile,
+                    File = file,
+
+                    // only if shared
+                    AccessMode = sharedFile?.AccessMode,
+                    ValidUntil = sharedFile?.ValidUntil,
+                    SharedUserName = sharedFile?.SharedUserName,
+                    SharedUserPhotoAccessId = sharedFile?.SharedUserPhotoAccessId,
+                    IsInherited = sharedFile?.IsInherited
+                };
+
+                return (Result.Success(), ctx);
             }
             finally
             {

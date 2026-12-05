@@ -9,6 +9,7 @@ using Microsoft.Extensions.Options;
 using webFileSharingSystem.Core.Entities;
 using webFileSharingSystem.Core.Interfaces;
 using webFileSharingSystem.Core.Options;
+using webFileSharingSystem.Core.Specifications;
 using webFileSharingSystem.Core.Services;
 using webFileSharingSystem.UnitTests.Helpers;
 using Xunit;
@@ -203,6 +204,145 @@ namespace webFileSharingSystem.UnitTests.Services
             Assert.True(isJunkAfterRetry);
         }
 
+        [Fact]
+        public async Task CreateNewFileAsync_WhenStorageInitializationThrows_DoesNotCommitMetadataOrQuota()
+        {
+            var fixture = CreateCreationFixture();
+            fixture.PersistenceService.GenerateException = new IOException("Simulated storage initialization failure");
+            fixture.PersistenceService.CreateStorageBeforeGenerateFailure = true;
+
+            var (result, operationContext) = await fixture.Service.CreateNewFileAsync(
+                fixture.UploaderId,
+                fixture.TargetDirectory.Id,
+                "new.bin",
+                "application/octet-stream",
+                fixture.UploadSize,
+                TestContext.Current.CancellationToken);
+
+            Assert.False(result.Succeeded);
+            Assert.Contains("Problem during upload initialization", result.Errors);
+            Assert.Null(operationContext);
+            AssertUnchangedCommittedCreateState(fixture);
+
+            var pendingFile = fixture.UnitOfWork.GetRepository<FileEntity>().Items
+                .Single(file => file.FileName == "new.bin");
+            Assert.Null(fixture.Service.GetCachedPartialFileInfo(fixture.UploaderId, pendingFile.Id));
+            Assert.False(fixture.PersistenceService.ContainsStorage(fixture.PersistenceService.LastGeneratedFileGuid!.Value));
+        }
+
+        [Fact]
+        public async Task CreateNewFileAsync_WhenMetadataCommitReturnsZero_CleansStorageAndDoesNotCommitChanges()
+        {
+            var fixture = CreateCreationFixture();
+            fixture.UnitOfWork.BeforeComplete = () =>
+                Assert.True(fixture.PersistenceService.ContainsStorage(
+                    fixture.PersistenceService.LastGeneratedFileGuid!.Value));
+            fixture.UnitOfWork.EnqueueCompleteResult(0);
+
+            var (result, operationContext) = await fixture.Service.CreateNewFileAsync(
+                fixture.UploaderId,
+                fixture.TargetDirectory.Id,
+                "new.bin",
+                "application/octet-stream",
+                fixture.UploadSize,
+                TestContext.Current.CancellationToken);
+
+            Assert.False(result.Succeeded);
+            Assert.Contains("Problem during upload initialization", result.Errors);
+            Assert.Null(operationContext);
+            AssertUnchangedCommittedCreateState(fixture);
+            Assert.False(fixture.PersistenceService.ContainsStorage(fixture.PersistenceService.LastGeneratedFileGuid!.Value));
+            Assert.Null(fixture.Service.GetCachedPartialFileInfo(
+                fixture.UploaderId,
+                fixture.UnitOfWork.LastAttemptedFileIds.Except(fixture.UnitOfWork.CommittedFileIds).Single()));
+        }
+
+        [Fact]
+        public async Task CreateNewFileAsync_WhenMetadataCommitThrows_CleansStorageAndPreservesCommitException()
+        {
+            var fixture = CreateCreationFixture();
+            var commitException = new IOException("Simulated metadata-commit failure");
+            fixture.UnitOfWork.EnqueueCompleteException(commitException);
+
+            var thrownException = await Assert.ThrowsAsync<IOException>(() => fixture.Service.CreateNewFileAsync(
+                fixture.UploaderId,
+                fixture.TargetDirectory.Id,
+                "new.bin",
+                "application/octet-stream",
+                fixture.UploadSize,
+                TestContext.Current.CancellationToken));
+
+            Assert.Same(commitException, thrownException);
+            AssertUnchangedCommittedCreateState(fixture);
+            Assert.False(fixture.PersistenceService.ContainsStorage(fixture.PersistenceService.LastGeneratedFileGuid!.Value));
+            Assert.Null(fixture.Service.GetCachedPartialFileInfo(
+                fixture.UploaderId,
+                fixture.UnitOfWork.LastAttemptedFileIds.Except(fixture.UnitOfWork.CommittedFileIds).Single()));
+        }
+
+        [Fact]
+        public async Task CreateNewFileAsync_WhenCleanupThrows_PreservesMetadataCommitException()
+        {
+            var fixture = CreateCreationFixture();
+            var commitException = new IOException("Original metadata-commit failure");
+            fixture.UnitOfWork.EnqueueCompleteException(commitException);
+            fixture.PersistenceService.DeleteException = new IOException("Simulated storage-cleanup failure");
+
+            var thrownException = await Assert.ThrowsAsync<IOException>(() => fixture.Service.CreateNewFileAsync(
+                fixture.UploaderId,
+                fixture.TargetDirectory.Id,
+                "new.bin",
+                "application/octet-stream",
+                fixture.UploadSize,
+                TestContext.Current.CancellationToken));
+
+            Assert.Same(commitException, thrownException);
+            Assert.IsType<IOException>(thrownException.Data["StorageCleanupFailure"]);
+            Assert.True(fixture.PersistenceService.ContainsStorage(fixture.PersistenceService.LastGeneratedFileGuid!.Value));
+            AssertUnchangedCommittedCreateState(fixture);
+            Assert.Null(fixture.Service.GetCachedPartialFileInfo(
+                fixture.UploaderId,
+                fixture.UnitOfWork.LastAttemptedFileIds.Except(fixture.UnitOfWork.CommittedFileIds).Single()));
+        }
+
+        [Fact]
+        public async Task CreateNewFileAsync_WhenSharedContextLookupThrows_KeepsCommittedFileAndStorage()
+        {
+            var fixture = CreateCreationFixture(sharedTarget: true);
+            var lookupException = new IOException("Simulated shared-file lookup failure");
+            fixture.UnitOfWork.SharedFileLookupException = lookupException;
+
+            var thrownException = await Assert.ThrowsAsync<IOException>(() => fixture.Service.CreateNewFileAsync(
+                fixture.UploaderId,
+                fixture.TargetDirectory.Id,
+                "new.bin",
+                "application/octet-stream",
+                fixture.UploadSize,
+                TestContext.Current.CancellationToken));
+
+            Assert.Same(lookupException, thrownException);
+            var createdFile = fixture.UnitOfWork.GetRepository<FileEntity>().Items
+                .Single(file => file.FileName == "new.bin");
+            Assert.True(fixture.UnitOfWork.HasCommittedFile(createdFile));
+            Assert.Equal(
+                fixture.InitialCommittedFileCount + 1,
+                fixture.UnitOfWork.CommittedFileCount);
+            Assert.Equal(
+                fixture.InitialCommittedPartialInfoCount + 1,
+                fixture.UnitOfWork.CommittedPartialInfoCount);
+            Assert.Equal(
+                fixture.InitialUsedSpace + (ulong)fixture.UploadSize,
+                fixture.UnitOfWork.GetCommittedUsedSpace(fixture.Owner));
+            Assert.Equal(
+                fixture.InitialRootSize + (ulong)fixture.UploadSize,
+                fixture.UnitOfWork.GetCommittedFileSize(fixture.RootDirectory));
+            Assert.Equal(
+                fixture.InitialTargetSize + (ulong)fixture.UploadSize,
+                fixture.UnitOfWork.GetCommittedFileSize(fixture.TargetDirectory));
+            Assert.True(fixture.PersistenceService.ContainsStorage(createdFile.FileGuid!.Value));
+            Assert.NotNull(fixture.Service.GetCachedPartialFileInfo(fixture.UploaderId, createdFile.Id));
+        }
+
         private static async Task AssertCacheActiveAndDirtyAsync(ReadyUpload upload)
         {
             var (missingChunksResult, missingChunks) = await upload.Service.GetMissingFileChunks(
@@ -215,6 +355,15 @@ namespace webFileSharingSystem.UnitTests.Services
             var (isDirty, isJunk) = GetCacheFlags(upload.UserId, upload.File.Id);
             Assert.True(isDirty);
             Assert.False(isJunk);
+        }
+
+        private static void AssertUnchangedCommittedCreateState(CreationUpload fixture)
+        {
+            Assert.Equal(fixture.InitialCommittedFileCount, fixture.UnitOfWork.CommittedFileCount);
+            Assert.Equal(fixture.InitialCommittedPartialInfoCount, fixture.UnitOfWork.CommittedPartialInfoCount);
+            Assert.Equal(fixture.InitialUsedSpace, fixture.UnitOfWork.GetCommittedUsedSpace(fixture.Owner));
+            Assert.Equal(fixture.InitialRootSize, fixture.UnitOfWork.GetCommittedFileSize(fixture.RootDirectory));
+            Assert.Equal(fixture.InitialTargetSize, fixture.UnitOfWork.GetCommittedFileSize(fixture.TargetDirectory));
         }
 
         private static (bool IsDirty, bool IsJunk) GetCacheFlags(int userId, int fileId)
@@ -287,6 +436,70 @@ namespace webFileSharingSystem.UnitTests.Services
             return new ReadyUpload(userId, file, partialFileInfo, unitOfWork, persistenceService, service);
         }
 
+        private static CreationUpload CreateCreationFixture(bool sharedTarget = false)
+        {
+            var ownerId = Interlocked.Increment(ref _nextUserId);
+            var uploaderId = sharedTarget ? Interlocked.Increment(ref _nextUserId) : ownerId;
+            var unitOfWork = new TransactionalFakeUnitOfWork();
+            var userRepository = unitOfWork.GetRepository<ApplicationUser>();
+            var owner = CreateApplicationUser(ownerId, "upload-owner");
+            userRepository.Add(owner);
+            if (sharedTarget)
+                userRepository.Add(CreateApplicationUser(uploaderId, "upload-guest"));
+
+            var rootDirectory = new FileEntity
+            {
+                UserId = ownerId,
+                FileName = "root",
+                IsDirectory = true,
+                FileStatus = FileStatus.Completed,
+                Size = 120
+            };
+            unitOfWork.GetRepository<FileEntity>().Add(rootDirectory);
+
+            var targetDirectory = new FileEntity
+            {
+                UserId = ownerId,
+                ParentId = rootDirectory.Id,
+                FileName = "target",
+                IsDirectory = true,
+                FileStatus = FileStatus.Completed,
+                Size = 60
+            };
+            unitOfWork.GetRepository<FileEntity>().Add(targetDirectory);
+            unitOfWork.CaptureCommittedState();
+
+            var persistenceService = new CompletionFilePersistenceService();
+            var service = new UploadService(
+                unitOfWork,
+                persistenceService,
+                Options.Create(new StorageSettings()),
+                new NoOpUserLocks(),
+                new AllowAllGuardService());
+
+            return new CreationUpload(
+                uploaderId,
+                owner,
+                rootDirectory,
+                targetDirectory,
+                7,
+                unitOfWork,
+                persistenceService,
+                service);
+        }
+
+        private static ApplicationUser CreateApplicationUser(int id, string name)
+        {
+            var user = new ApplicationUser(name, null, $"identity-{id}", quota: 10_000)
+            {
+                UsedSpace = 23
+            };
+            typeof(webFileSharingSystem.Core.Entities.Common.BaseEntity)
+                .GetProperty("Id", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!
+                .SetValue(user, id);
+            return user;
+        }
+
         private sealed class FailFirstSaveFilePersistenceService : IFilePersistenceService
         {
             private readonly Dictionary<(Guid FileGuid, int ChunkIndex), byte[]> _storedChunks = new();
@@ -347,8 +560,16 @@ namespace webFileSharingSystem.UnitTests.Services
 
         private sealed class CompletionFilePersistenceService : IFilePersistenceService
         {
+            private readonly HashSet<Guid> _storedFiles = new();
+
             public Exception? CommitException { get; set; }
+            public Exception? GenerateException { get; set; }
+            public Exception? DeleteException { get; set; }
+            public bool CreateStorageBeforeGenerateFailure { get; set; }
             public bool IsFinalized { get; private set; }
+            public Guid? LastGeneratedFileGuid { get; private set; }
+
+            public bool ContainsStorage(Guid fileGuid) => _storedFiles.Contains(fileGuid);
 
             public async Task SaveChunk(
                 int userId,
@@ -394,24 +615,57 @@ namespace webFileSharingSystem.UnitTests.Services
                 CancellationToken cancellationToken = default) =>
                 throw new NotSupportedException();
 
-            public Task GenerateNewFile(int userId, Guid fileGuid) =>
-                throw new NotSupportedException();
+            public Task GenerateNewFile(int userId, Guid fileGuid)
+            {
+                LastGeneratedFileGuid = fileGuid;
+                if (GenerateException is not null)
+                {
+                    if (CreateStorageBeforeGenerateFailure)
+                        _storedFiles.Add(fileGuid);
 
-            public Task DeleteExistingFile(int userId, Guid fileGuid) =>
-                throw new NotSupportedException();
+                    return Task.FromException(GenerateException);
+                }
+
+                _storedFiles.Add(fileGuid);
+                return Task.CompletedTask;
+            }
+
+            public Task DeleteExistingFile(int userId, Guid fileGuid)
+            {
+                if (DeleteException is not null)
+                    return Task.FromException(DeleteException);
+
+                _storedFiles.Remove(fileGuid);
+                return Task.CompletedTask;
+            }
         }
 
         private sealed class TransactionalFakeUnitOfWork : IUnitOfWork
         {
             private readonly FakeUnitOfWork _inner = new();
+            private readonly TransactionalFakeCustomQueriesRepository _customQueriesRepository;
             private readonly Queue<CompleteOutcome> _completeOutcomes = new();
-            private Dictionary<FileEntity, FileStatus> _committedFileStatuses = new();
+            private HashSet<FileEntity> _committedFiles = new();
+            private Dictionary<FileEntity, FileState> _committedFileStates = new();
+            private HashSet<ApplicationUser> _committedUsers = new();
+            private Dictionary<ApplicationUser, UserState> _committedUserStates = new();
             private HashSet<PartialFileInfo> _committedPartialFiles = new();
             private Dictionary<PartialFileInfo, byte[]> _committedPersistenceMaps = new();
 
-            public Action? BeforeComplete { get; set; }
+            public TransactionalFakeUnitOfWork()
+            {
+                _customQueriesRepository = new TransactionalFakeCustomQueriesRepository(
+                    _inner.GetRepository<FileEntity>());
+            }
 
-            public ICustomQueriesRepository CustomQueriesRepository() => _inner.CustomQueriesRepository();
+            public Action? BeforeComplete { get; set; }
+            public Exception? SharedFileLookupException
+            {
+                get => _customQueriesRepository.SharedFileLookupException;
+                set => _customQueriesRepository.SharedFileLookupException = value;
+            }
+
+            public ICustomQueriesRepository CustomQueriesRepository() => _customQueriesRepository;
 
             public IRepository<TEntity> Repository<TEntity>() where TEntity : webFileSharingSystem.Core.Entities.Common.BaseEntity =>
                 _inner.Repository<TEntity>();
@@ -428,17 +682,52 @@ namespace webFileSharingSystem.UnitTests.Services
 
             public void CaptureCommittedState()
             {
-                _committedFileStatuses = GetRepository<FileEntity>().Items
-                    .ToDictionary(file => file, file => file.FileStatus);
+                var fileRepository = GetRepository<FileEntity>();
+                var newFilePartialInfos = fileRepository.Items
+                    .Where(file => !_committedFiles.Contains(file) && file.PartialFileInfo is not null)
+                    .Select(file => file.PartialFileInfo!)
+                    .ToArray();
+                _committedFiles = new HashSet<FileEntity>(fileRepository.Items);
+                _committedFileStates = fileRepository.Items.ToDictionary(
+                    file => file,
+                    file => new FileState(
+                        file.FileStatus,
+                        file.Size,
+                        file.UserId,
+                        file.ParentId,
+                        file.FileName,
+                        file.IsDirectory,
+                        file.PartialFileInfo));
+
+                var userRepository = GetRepository<ApplicationUser>();
+                _committedUsers = new HashSet<ApplicationUser>(userRepository.Items);
+                _committedUserStates = userRepository.Items.ToDictionary(
+                    user => user,
+                    user => new UserState(user.UsedSpace, user.Quota));
+
                 _committedPartialFiles = new HashSet<PartialFileInfo>(
                     GetRepository<PartialFileInfo>().Items);
+                _committedPartialFiles.UnionWith(newFilePartialInfos);
                 _committedPersistenceMaps = _committedPartialFiles.ToDictionary(
                     partialFileInfo => partialFileInfo,
                     partialFileInfo => partialFileInfo.PersistenceMap.ToArray());
             }
 
+            public int CommittedFileCount => _committedFiles.Count;
+            public int CommittedPartialInfoCount => _committedPartialFiles.Count;
+            public int[] CommittedFileIds => _committedFiles.Select(file => file.Id).ToArray();
+            public int[] LastAttemptedFileIds { get; private set; } = Array.Empty<int>();
+
+            public bool HasCommittedFile(FileEntity file) => _committedFiles.Contains(file);
+
+            public ulong GetCommittedUsedSpace(ApplicationUser user) =>
+                _committedUserStates[user].UsedSpace;
+
+            public ulong GetCommittedFileSize(FileEntity file) =>
+                _committedFileStates[file].Size;
+
             public FileStatus GetCommittedFileStatus(FileEntity file) =>
-                _committedFileStatuses[file];
+                _committedFileStates[file].FileStatus;
 
             public bool HasCommittedPartialFileInfo(PartialFileInfo partialFileInfo) =>
                 _committedPartialFiles.Contains(partialFileInfo);
@@ -449,6 +738,9 @@ namespace webFileSharingSystem.UnitTests.Services
             public Task<int> Complete(CancellationToken cancellationToken = default)
             {
                 BeforeComplete?.Invoke();
+                LastAttemptedFileIds = GetRepository<FileEntity>().Items
+                    .Select(file => file.Id)
+                    .ToArray();
                 var outcome = _completeOutcomes.Count == 0
                     ? new CompleteOutcome(1, null)
                     : _completeOutcomes.Dequeue();
@@ -470,8 +762,44 @@ namespace webFileSharingSystem.UnitTests.Services
 
             private void RestoreCommittedState()
             {
-                foreach (var (file, status) in _committedFileStatuses)
-                    file.FileStatus = status;
+                var fileRepository = GetRepository<FileEntity>();
+                foreach (var file in fileRepository.Items.ToArray())
+                {
+                    if (!_committedFiles.Contains(file))
+                        fileRepository.Remove(file);
+                }
+
+                foreach (var file in _committedFiles)
+                {
+                    if (!fileRepository.Items.Contains(file))
+                        fileRepository.Add(file);
+
+                    var state = _committedFileStates[file];
+                    file.FileStatus = state.FileStatus;
+                    file.Size = state.Size;
+                    file.UserId = state.UserId;
+                    file.ParentId = state.ParentId;
+                    file.FileName = state.FileName;
+                    file.IsDirectory = state.IsDirectory;
+                    file.PartialFileInfo = state.PartialFileInfo;
+                }
+
+                var userRepository = GetRepository<ApplicationUser>();
+                foreach (var user in userRepository.Items.ToArray())
+                {
+                    if (!_committedUsers.Contains(user))
+                        userRepository.Remove(user);
+                }
+
+                foreach (var user in _committedUsers)
+                {
+                    if (!userRepository.Items.Contains(user))
+                        userRepository.Add(user);
+
+                    var state = _committedUserStates[user];
+                    user.UsedSpace = state.UsedSpace;
+                    user.Quota = state.Quota;
+                }
 
                 var partialFileRepository = GetRepository<PartialFileInfo>();
                 foreach (var partialFileInfo in partialFileRepository.Items.ToArray())
@@ -487,7 +815,95 @@ namespace webFileSharingSystem.UnitTests.Services
                 }
             }
 
+            private sealed record FileState(
+                FileStatus FileStatus,
+                ulong Size,
+                int UserId,
+                int? ParentId,
+                string FileName,
+                bool IsDirectory,
+                PartialFileInfo? PartialFileInfo);
+
+            private sealed record UserState(ulong UsedSpace, ulong Quota);
+
             private sealed record CompleteOutcome(int? Result, Exception? Exception);
+        }
+
+        private sealed class TransactionalFakeCustomQueriesRepository : ICustomQueriesRepository
+        {
+            private readonly FakeCustomQueriesRepository _inner;
+
+            public TransactionalFakeCustomQueriesRepository(FakeRepository<FileEntity> fileRepository)
+            {
+                _inner = new FakeCustomQueriesRepository(fileRepository);
+            }
+
+            public Exception? SharedFileLookupException { get; set; }
+
+            public Task<IEnumerable<FilePathPart>> FindPathToAllParentsForUserFile(
+                int fileId,
+                CancellationToken cancellationToken = default) =>
+                _inner.FindPathToAllParentsForUserFile(fileId, cancellationToken);
+
+            public Task<IEnumerable<FilePathPart>> FindPathToAllParentForSharedFile(
+                int userId,
+                int fileId,
+                CancellationToken cancellationToken = default) =>
+                _inner.FindPathToAllParentForSharedFile(userId, fileId, cancellationToken);
+
+            public Task<List<FileEntity>> GetListOfAllChildrenAsFiles(
+                int parentId,
+                CancellationToken cancellationToken = default) =>
+                _inner.GetListOfAllChildrenAsFiles(parentId, cancellationToken);
+
+            public Task<FileAccessMode?> GetSharedFileAccessMode(
+                int fileId,
+                int userId,
+                CancellationToken cancellationToken = default) =>
+                _inner.GetSharedFileAccessMode(fileId, userId, cancellationToken);
+
+            public Task<List<FileEntity>> GetListOfAllParentsAsFiles(
+                int parentId,
+                CancellationToken cancellationToken = default) =>
+                _inner.GetListOfAllParentsAsFiles(parentId, cancellationToken);
+
+            public Task<List<FileEntity>> GetListOfAllFilesFromLocations(
+                IList<int> fileIds,
+                CancellationToken cancellationToken = default) =>
+                _inner.GetListOfAllFilesFromLocations(fileIds, cancellationToken);
+
+            public IQueryable<FileEntity> GetFilteredListOfAllChildrenAsFilesQuery(
+                int parentId,
+                ISpecification<FileEntity> spec) =>
+                _inner.GetFilteredListOfAllChildrenAsFilesQuery(parentId, spec);
+
+            public IQueryable<FileEntity> GetListOfFilesSharedByUserIdQuery(
+                int userId,
+                ISpecification<FileEntity> spec) =>
+                _inner.GetListOfFilesSharedByUserIdQuery(userId, spec);
+
+            public IQueryable<SharedFileSqlRow> GetListOfSharedFilesQuery(
+                int userId,
+                int? parentId,
+                ISpecification<SharedFileSqlRow> spec) =>
+                _inner.GetListOfSharedFilesQuery(userId, parentId, spec);
+
+            public IQueryable<SharedFileSqlRow> GetListOfSharedFilesSubtreeQuery(
+                int userId,
+                int? parentId,
+                ISpecification<SharedFileSqlRow> spec) =>
+                _inner.GetListOfSharedFilesSubtreeQuery(userId, parentId, spec);
+
+            public Task<SharedFileSqlRow?> GetSharedFileById(
+                int userId,
+                int fileId,
+                CancellationToken token = default)
+            {
+                if (SharedFileLookupException is not null)
+                    return Task.FromException<SharedFileSqlRow?>(SharedFileLookupException);
+
+                return _inner.GetSharedFileById(userId, fileId, token);
+            }
         }
 
         private sealed class ReadyUpload
@@ -514,6 +930,48 @@ namespace webFileSharingSystem.UnitTests.Services
             public TransactionalFakeUnitOfWork UnitOfWork { get; }
             public CompletionFilePersistenceService PersistenceService { get; }
             public UploadService Service { get; }
+        }
+
+        private sealed class CreationUpload
+        {
+            public CreationUpload(
+                int uploaderId,
+                ApplicationUser owner,
+                FileEntity rootDirectory,
+                FileEntity targetDirectory,
+                long uploadSize,
+                TransactionalFakeUnitOfWork unitOfWork,
+                CompletionFilePersistenceService persistenceService,
+                UploadService service)
+            {
+                UploaderId = uploaderId;
+                Owner = owner;
+                RootDirectory = rootDirectory;
+                TargetDirectory = targetDirectory;
+                UploadSize = uploadSize;
+                UnitOfWork = unitOfWork;
+                PersistenceService = persistenceService;
+                Service = service;
+                InitialCommittedFileCount = unitOfWork.CommittedFileCount;
+                InitialCommittedPartialInfoCount = unitOfWork.CommittedPartialInfoCount;
+                InitialUsedSpace = unitOfWork.GetCommittedUsedSpace(owner);
+                InitialRootSize = unitOfWork.GetCommittedFileSize(rootDirectory);
+                InitialTargetSize = unitOfWork.GetCommittedFileSize(targetDirectory);
+            }
+
+            public int UploaderId { get; }
+            public ApplicationUser Owner { get; }
+            public FileEntity RootDirectory { get; }
+            public FileEntity TargetDirectory { get; }
+            public long UploadSize { get; }
+            public TransactionalFakeUnitOfWork UnitOfWork { get; }
+            public CompletionFilePersistenceService PersistenceService { get; }
+            public UploadService Service { get; }
+            public int InitialCommittedFileCount { get; }
+            public int InitialCommittedPartialInfoCount { get; }
+            public ulong InitialUsedSpace { get; }
+            public ulong InitialRootSize { get; }
+            public ulong InitialTargetSize { get; }
         }
     }
 }
