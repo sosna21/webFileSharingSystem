@@ -1,32 +1,29 @@
 import { Component, inject } from '@angular/core';
-import { FileService } from '../../../core/services/file.service';
+import { FileViewService } from '../../../core/services/file-view.service';
 import { BaseDiscPageComponent } from '../base-disc-page/base-disc-page.component';
 import { BaseDiscPageHeaderComponent } from '../base-disc-page/base-disc-page-header/base-disc-page-header.component';
-import { UserFilesTableComponent } from '../../../shared/user-files-table/user-files-table.component';
+import { UserFilesViewComponent } from '../../../shared/user-files-view/user-files-view.component';
 import { SelectionService } from '../../../core/services/selection.service';
 import { AppFile } from '../../../core/models/app-file.model';
 import { FileActionsStripComponent } from '../home/file-actions-strip/file-actions-strip.component';
 import { StateService } from '../../../core/services/state.service';
-import { UserFilesGridComponent } from '../../../shared/user-files-grid/user-files-grid.component';
 
 @Component({
   selector: 'app-recent',
   imports: [
     BaseDiscPageComponent,
     BaseDiscPageHeaderComponent,
-    UserFilesTableComponent,
+    UserFilesViewComponent,
     FileActionsStripComponent,
-    UserFilesGridComponent,
   ],
   providers: [SelectionService<AppFile>],
   templateUrl: './recent.component.html',
   styleUrl: './recent.component.scss',
 })
 export class RecentComponent {
-  private readonly fileService = inject(FileService);
+  private readonly fileService = inject(FileViewService);
   private readonly selectionService = inject(SelectionService<AppFile>);
   readonly viewMode = inject(StateService).viewMode;
-
   constructor() {
     this.selectionService.init(this.fileService.userFiles);
   }

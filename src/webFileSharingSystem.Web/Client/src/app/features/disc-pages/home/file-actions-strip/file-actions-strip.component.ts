@@ -1,6 +1,7 @@
 import { Component, computed, inject, Injector, signal } from '@angular/core';
 import { SelectFilenameDirective } from '../../../../core/directives/select-filename.directive';
-import { FileService } from '../../../../core/services/file.service';
+import { FileViewService } from '../../../../core/services/file-view.service';
+import { FileOperationsService } from '../../../../core/services/file-operations.service';
 import { FormsModule } from '@angular/forms';
 import { NgbTooltipModule } from '@ng-bootstrap/ng-bootstrap';
 import { DownloadService } from '../../../../core/services/download.service';
@@ -11,6 +12,7 @@ import { ShareAccessMode } from '../../../../core/models/share-access-mode.model
 import { generateUniqueDirName } from '../../../../core/utils/file-utils';
 import { AppFile } from '../../../../core/models/app-file.model';
 import { ModalService } from '../../../../core/services/modal.service';
+import { StateService } from '../../../../core/services/state.service';
 
 @Component({
   selector: 'app-file-actions-strip',
@@ -22,13 +24,18 @@ import { ModalService } from '../../../../core/services/modal.service';
   },
 })
 export class FileActionsStripComponent {
-  private readonly fileService = inject(FileService);
-  private readonly selectionService = inject(SelectionService<BaseFile>);
+  private readonly fileService = inject(FileViewService);
+  private readonly fileOperations = inject(FileOperationsService);
+  private readonly selectionService: SelectionService<BaseFile> = inject(
+    SelectionService<BaseFile>,
+  );
 
   private readonly shareService = inject(FileShareService);
   private readonly modalService = inject(ModalService);
   private readonly downloadService = inject(DownloadService);
   private readonly injector = inject(Injector);
+  private readonly viewMode = inject(StateService).viewMode;
+
   private readonly names = this.fileService.names;
   readonly showDirCreateNameInput = signal(false);
   readonly newFolderName = signal('');
@@ -47,7 +54,7 @@ export class FileActionsStripComponent {
   );
   readonly canPaste = computed(
     () =>
-      !!this.fileService.awaitingActionState() &&
+      !!this.fileOperations.awaitingActionState() &&
       this.fileService.isParentMinWriteAccess(),
   );
   readonly canCopyDownload = computed(
@@ -79,7 +86,7 @@ export class FileActionsStripComponent {
       this.selectedFiles().length === 1 &&
       this.selectedFiles()[0].fileStatus === FileStatus.Completed &&
       (this.selectedFiles()[0].accessMode === undefined ||
-        this.selectedFiles()[0].accessMode >= ShareAccessMode.ReadWrite),
+        this.selectedFiles()[0].accessMode! >= ShareAccessMode.ReadWrite),
   );
 
   readonly canDelete = computed(
@@ -91,7 +98,7 @@ export class FileActionsStripComponent {
       (this.selectedFiles() as BaseFile[]).every(
         (file) =>
           file.accessMode === undefined ||
-          file.accessMode >= ShareAccessMode.FullAccess,
+          file.accessMode! >= ShareAccessMode.FullAccess,
       ),
   );
 
@@ -101,7 +108,7 @@ export class FileActionsStripComponent {
 
   createDirectory() {
     if (this.isNameForbidden()) return;
-    this.fileService.createDirectoryWithFeedback(this.newFolderName(), (id) => {
+    this.fileOperations.createDirectoryWithFeedback(this.newFolderName(), (id) => {
       this.selectionService.selectedIds.set(new Set([id]));
       this.selectionService.scrollToId(id);
     });
@@ -128,7 +135,7 @@ export class FileActionsStripComponent {
 
     if (!newDirName) return;
 
-    this.fileService.createDirectoryWithFeedback(newDirName, (id) => {
+    this.fileOperations.createDirectoryWithFeedback(newDirName, (id) => {
       this.selectionService.selectedIds.set(new Set([id]));
       this.selectionService.scrollToId(id);
     });
@@ -144,7 +151,7 @@ export class FileActionsStripComponent {
 
   onCut() {
     if (!this.canFileAction()) return;
-    this.fileService.markFilesToMoveWithFeedback(
+    this.fileOperations.markFilesToMoveWithFeedback(
       this.selectedFiles().filter(
         (file) => file.fileStatus === FileStatus.Completed,
       ),
@@ -153,7 +160,7 @@ export class FileActionsStripComponent {
 
   onCopy() {
     if (!this.canCopyDownload()) return;
-    this.fileService.markFilesToCopyWithFeedback(
+    this.fileOperations.markFilesToCopyWithFeedback(
       this.selectedFiles().filter(
         (file) => file.fileStatus === FileStatus.Completed,
       ),
@@ -162,7 +169,7 @@ export class FileActionsStripComponent {
 
   onPaste() {
     if (!this.canPaste()) return;
-    this.fileService.pasteFilesWithFeedback((ids) => {
+    this.fileOperations.pasteFilesWithFeedback((ids) => {
       this.selectionService.selectedIds.set(ids);
       if (ids.size > 0) {
         this.selectionService.scrollToId(Array.from(ids).pop()!);
@@ -170,9 +177,35 @@ export class FileActionsStripComponent {
     });
   }
 
-  onRename() {
+  async onRenameModal() {
     if (!this.canRename()) return;
-    this.fileService.editingId.set(this.selectedFiles()[0].id);
+
+    const file = this.selectedFiles().at(0);
+    if (!file) return;
+
+    const newFileName = await this.modalService.getNewFileName({
+      startName: file.fileName,
+      blacklistedNames: new Set(
+        [...this.fileService.names()].filter(
+          (name) => name !== file.fileName,
+        ),
+      ),
+    });
+
+    if (!newFileName || newFileName === file.fileName) return;
+
+    this.fileOperations.renameFileWithFeedback(file, newFileName);
+  }
+
+  async onRename() {
+    if (!this.canRename()) return;
+
+    if (this.viewMode() === 'grid') {
+      await this.onRenameModal();
+      return;
+    }
+
+    this.fileOperations.editingId.set(this.selectedFiles()[0].id);
   }
 
   onShare() {
@@ -199,7 +232,7 @@ export class FileActionsStripComponent {
 
   onDelete() {
     if (!this.canFileAction()) return;
-    this.fileService.deleteFilesWithFeedback(
+    this.fileOperations.deleteFilesWithFeedback(
       this.selectedFiles().filter(
         (file) => file.fileStatus === FileStatus.Completed,
       ),

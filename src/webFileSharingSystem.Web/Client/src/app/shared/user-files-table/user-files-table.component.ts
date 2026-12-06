@@ -5,12 +5,13 @@ import {
   Component,
   computed,
   ElementRef,
+  effect,
   inject,
-  Injector,
   signal,
   TrackByFunction,
   viewChild,
   viewChildren,
+  output,
 } from '@angular/core';
 import {
   NgbTooltipModule,
@@ -18,18 +19,14 @@ import {
   NgbTooltip,
 } from '@ng-bootstrap/ng-bootstrap';
 import { AppFile } from '../../core/models/app-file.model';
-import { DownloadService } from '../../core/services/download.service';
-import { FileShareService } from '../../core/services/file-share.service';
 import { FileUploadService } from '../../core/services/file-upload.service';
-import { FileService } from '../../core/services/file.service';
+import { FileViewService } from '../../core/services/file-view.service';
+import { FileOperationsService } from '../../core/services/file-operations.service';
 import { ModalService } from '../../core/services/modal.service';
 import { SelectionService } from '../../core/services/selection.service';
 import { DragDropService } from '../../core/services/drag-drop.service';
 import { DragPreviewComponent } from '../drag-preview/drag-preview.component';
-import { UserFilesContextMenuComponent } from './user-files-context-menu/user-files-context-menu.component';
 import { FileStatus, ProgressStatus } from '../../core/models/base-file.model';
-import { UploadOverlayComponent } from '../upload-overlay/upload-overlay.component';
-import { TableContextMenuComponent } from '../table-context-menu/table-context-menu.component';
 import { generateUniqueDirName } from '../../core/utils/file-utils';
 import { FileNameCellComponent } from '../table-cells/file-name-cell/file-name-cell.component';
 import { RowSelectorCellComponent } from '../table-cells/row-selector-cell/row-selector-cell.component';
@@ -44,6 +41,12 @@ import { SortableHeaderComponent } from '../sortable-header/sortable-header.comp
 import { TooltipOnOverflowDirective } from '../../core/directives/tooltip-on-overflow.directive';
 import { StateService } from '../../core/services/state.service';
 import { SelectionAreaComponent } from '../selection-area/selection-area.component';
+import { MobileFileActionsComponent } from '../mobile-file-actions/mobile-file-actions.component';
+import {
+  UserFilesContextMenuRequest,
+  UserFilesDirectoryMenuRequest,
+  UserFilesOperation,
+} from '../user-files-view/user-files-view.types';
 
 @Component({
   selector: 'app-user-files-table',
@@ -51,11 +54,8 @@ import { SelectionAreaComponent } from '../selection-area/selection-area.compone
     CommonModule,
     NgbTooltipModule,
     NgbDropdownModule,
-    UserFilesContextMenuComponent,
     DragPreviewComponent,
     CdkTableModule,
-    UploadOverlayComponent,
-    TableContextMenuComponent,
     FileNameCellComponent,
     RowSelectorCellComponent,
     ActionsCellComponent,
@@ -67,6 +67,7 @@ import { SelectionAreaComponent } from '../selection-area/selection-area.compone
     SortableHeaderComponent,
     TooltipOnOverflowDirective,
     SelectionAreaComponent,
+    MobileFileActionsComponent,
   ],
   templateUrl: './user-files-table.component.html',
   styleUrl: './user-files-table.component.scss',
@@ -75,39 +76,46 @@ import { SelectionAreaComponent } from '../selection-area/selection-area.compone
     style: 'max-height: 100%; min-height: 400px',
     '(window:keydown)': 'onKeydown($event)',
     '(window:pointermove)': 'onRubberBandPointerMove($event)',
-    '(window:pointerup)': 'onRubberBandPointerUp()',
-    '(window:pointercancel)': 'onRubberBandPointerCancel()',
+    '(window:pointerup)': 'onRubberBandPointerUp($event)',
+    '(window:pointercancel)': 'onRubberBandPointerCancel($event)',
   },
 })
 export class UserFilesTableComponent {
   readonly FileStatus = FileStatus;
   readonly ProgressStatus = ProgressStatus;
-  private readonly fileService = inject(FileService);
+  private readonly fileService = inject(FileViewService);
+  private readonly fileOperations = inject(FileOperationsService);
   private readonly uploadService = inject(FileUploadService);
-  private readonly downloadService = inject(DownloadService);
   private readonly authService = inject(AuthenticationService);
-  private readonly shareService = inject(FileShareService);
   private readonly modalService = inject(ModalService);
-  private readonly injector = inject(Injector);
   private readonly selection = inject(SelectionService<AppFile>);
   private readonly dragFacade = inject(DragDropService<AppFile>);
   private readonly changeDetectorRef = inject(ChangeDetectorRef);
-  readonly editingId = this.fileService.editingId;
-  readonly loadingIds = this.fileService.loadingIds;
-  readonly canPaste = computed(() => !!this.fileService.awaitingActionState());
+  readonly editingId = this.fileOperations.editingId;
+  readonly loadingIds = this.fileOperations.loadingIds;
+  readonly canPaste = computed(() => !!this.fileOperations.awaitingActionState());
   readonly sortOption = this.fileService.sortOption;
   readonly currentDirectoryAccessMode = computed(
     () => this.fileService.parentBreadcrumb()?.accessMode,
   );
   readonly viewMode = inject(StateService).viewMode;
   readonly rubberBandItemSelector = 'tr[cdk-row]';
+  readonly fileContextMenuRequested = output<UserFilesContextMenuRequest>();
+  readonly directoryContextMenuRequested =
+    output<UserFilesDirectoryMenuRequest>();
+  readonly selectionInteractionStarted = output();
+  readonly operationRequested = output<UserFilesOperation>();
 
   constructor() {
     this.selection.setScrollContainer(this.scrollContainer);
+    effect(() => {
+      this.fileService.parentId();
+      this.scrollContainer()?.nativeElement.scrollTo({ top: 0 });
+    });
   }
 
   toggleSort(column: string) {
-    this.fileService.toggleSort(column);
+    this.operationRequested.emit({ type: 'sort', column });
   }
 
   columnsToDisplay = signal<(keyof AppFile | (string & {}))[]>([
@@ -133,7 +141,7 @@ export class UserFilesTableComponent {
   files = this.fileService.userFiles;
   selectedIds = this.selection.selectedIds;
   selectedFiles = this.selection.selectedItems;
-  filesMarkedForAction = this.fileService.awaitingActionState;
+  filesMarkedForAction = this.fileOperations.awaitingActionState;
   areAllCheckboxesChecked = computed(
     () =>
       this.files().length > 0 &&
@@ -142,10 +150,7 @@ export class UserFilesTableComponent {
   currentUserId = computed(() => this.authService.currentUser()?.id);
 
   tooltips = viewChildren(NgbTooltip);
-  contextMenu = viewChild(UserFilesContextMenuComponent);
-  tableContextMenu = viewChild(TableContextMenuComponent);
   scrollContainer = viewChild<ElementRef<HTMLElement>>('scrollContainer');
-  contextMenuPosition = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 
   currentDirectoryId = this.fileService.parentId;
   trackByFileId: TrackByFunction<AppFile> = (_, file) => file.id;
@@ -223,26 +228,41 @@ export class UserFilesTableComponent {
     );
 
     if (started) {
-      event.preventDefault();
-      this.closeContextMenus();
+      this.selectionInteractionStarted.emit();
       (document.activeElement as HTMLElement | null)?.blur();
     }
   }
 
   onRubberBandPointerMove(event: PointerEvent) {
-    this.selection.updateRubberBandSelection(event);
+    this.selection.handlePointerMove(
+      event,
+      this.getFileIdAtPointer(event),
+      (clientX, clientY) => this.getFileIdAtPoint(clientX, clientY),
+    );
+  }
+
+  private getFileIdAtPointer(event: PointerEvent) {
+    return this.getFileIdAtPoint(event.clientX, event.clientY);
+  }
+
+  private getFileIdAtPoint(clientX: number, clientY: number) {
+    const element = document
+      .elementFromPoint(clientX, clientY)
+      ?.closest<HTMLElement>('[data-file-id]');
+    const fileId = element?.dataset['fileId'];
+    return fileId === undefined ? undefined : Number(fileId);
   }
 
   onRubberBandScroll() {
     this.selection.updateRubberBandSelection();
   }
 
-  onRubberBandPointerUp() {
-    this.selection.endRubberBandSelection();
+  onRubberBandPointerUp(event: PointerEvent) {
+    this.selection.handlePointerUp(event);
   }
 
-  onRubberBandPointerCancel() {
-    this.selection.endRubberBandSelection();
+  onRubberBandPointerCancel(event: PointerEvent) {
+    this.selection.handlePointerCancel(event);
   }
 
   checkAllCheckBox(ev: Event) {
@@ -250,8 +270,15 @@ export class UserFilesTableComponent {
     this.selection.toggleAll(target.checked);
   }
 
+  onFilePointerDown(file: AppFile, event: PointerEvent) {
+    this.selectionInteractionStarted.emit();
+    this.selection.handleFilePointerDown(event, file, (clientX, clientY) =>
+      this.getFileIdAtPoint(clientX, clientY),
+    );
+  }
+
   selectFile(file: AppFile, event: MouseEvent) {
-    this.selection.selectFile(file, event);
+    this.selection.handleClick(file, event);
   }
 
   viewWrapperClick(event: PointerEvent) {
@@ -263,6 +290,10 @@ export class UserFilesTableComponent {
       event.ctrlKey === false &&
       event.shiftKey === false
     ) {
+      if (this.selection.currentSelectionMode() === 'touch') {
+        this.selection.clear();
+        return;
+      }
       this.selection.clear();
     }
   }
@@ -277,7 +308,11 @@ export class UserFilesTableComponent {
   }
 
   rename(file: AppFile, newFileName: string) {
-    this.fileService.renameFileWithFeedback(file, newFileName);
+    this.operationRequested.emit({
+      type: 'rename-inline',
+      file,
+      name: newFileName,
+    });
   }
 
   fileRenameKeyDown($event: KeyboardEvent, file: AppFile) {
@@ -290,70 +325,67 @@ export class UserFilesTableComponent {
   }
 
   changeFavourite(files: AppFile[], changeTo: boolean) {
-    this.fileService.changeFilesFavouriteWithFeedback(files, changeTo);
+    this.operationRequested.emit({
+      type: 'toggle-favourite',
+      files,
+      value: changeTo,
+    });
     this.tooltips().forEach((t) => t.close());
   }
 
   downloadFiles(files: AppFile[]) {
-    this.downloadService.downloadFilesWithFeedback(files);
+    this.operationRequested.emit({ type: 'download', files });
   }
 
   async generateShareLink(files: AppFile[]) {
-    await this.shareService.generateShareLinkWithFeedback(
-      files.map((f) => f.id),
-    );
+    this.operationRequested.emit({ type: 'generate-link', files });
   }
 
   showShareManagementModal(sharedFile: AppFile) {
-    this.modalService.manageSharesModal(
-      {
-        sharedFile: sharedFile,
-        title: $localize`Manage shares for: '${sharedFile.fileName}'`,
-      },
-      this.injector,
-    );
+    this.operationRequested.emit({ type: 'manage-shares', file: sharedFile });
   }
 
   shareFile(files: AppFile[]) {
-    this.shareService.shareFilesWithFeedback(files);
+    this.operationRequested.emit({ type: 'share', files });
   }
 
-  contextMenuClick(event: MouseEvent, file: AppFile) {
+  contextMenuClick(event: PointerEvent, file: AppFile) {
     event.preventDefault();
     event.stopPropagation();
-    const position = { x: event.clientX, y: event.clientY };
+    if (event.pointerType != 'mouse') return;
+
     if (file && !this.selectedFiles().includes(file)) {
       this.selectedIds.set(new Set([file.id]));
     }
-
-    this.openContextMenu(position);
+    this.fileContextMenuRequested.emit({ event, file });
   }
 
-  tableContextMenuClick(event: MouseEvent) {
+  tableContextMenuClick(event: PointerEvent) {
     event.preventDefault();
     event.stopPropagation();
-    this.selection.clear();
-    const position = { x: event.clientX, y: event.clientY };
+    if ('pointerType' in event && event.pointerType !== 'mouse') {
+      return;
+    }
 
-    this.openTableContextMenu(position);
+    this.directoryContextMenuRequested.emit({ event });
   }
 
   actionIconClick(event: MouseEvent, file: AppFile) {
     this.selectedIds.set(new Set([file.id]));
     event.stopPropagation();
 
-    const rect = (event.target as HTMLElement).getBoundingClientRect();
-    const position = { x: rect.right, y: rect.bottom - rect.height / 4 };
-
-    this.openContextMenu(position);
-  }
-
-  refresh() {
-    location.reload();
+    this.fileContextMenuRequested.emit({
+      event: new PointerEvent('contextmenu', {
+        clientX: (event.target as HTMLElement).getBoundingClientRect().right,
+        clientY: (event.target as HTMLElement).getBoundingClientRect().bottom,
+        pointerType: 'mouse',
+      }),
+      file,
+    });
   }
 
   pasteFiles() {
-    this.fileService.pasteFilesWithFeedback((ids) => {
+    this.fileOperations.pasteFilesWithFeedback((ids) => {
       this.selection.selectedIds.set(ids);
       if (ids.size > 0) {
         this.selection.scrollToId(Array.from(ids).pop()!);
@@ -381,41 +413,22 @@ export class UserFilesTableComponent {
 
     if (!newDirName) return;
 
-    this.fileService.createDirectoryWithFeedback(newDirName, (id) => {
+    this.fileOperations.createDirectoryWithFeedback(newDirName, (id) => {
       this.selection.selectedIds.set(new Set([id]));
       this.selection.scrollToId(id);
     });
   }
 
-  private openContextMenu(position: { x: number; y: number }) {
-    this.contextMenu()?.close();
-    this.tableContextMenu()?.close();
-    this.contextMenuPosition.set(position);
-    this.contextMenu()?.open();
-  }
-
-  private openTableContextMenu(position: { x: number; y: number }) {
-    this.contextMenu()?.close();
-    this.tableContextMenu()?.close();
-    this.contextMenuPosition.set(position);
-    this.tableContextMenu()?.open();
-  }
-
-  private closeContextMenus() {
-    this.contextMenu()?.close();
-    this.tableContextMenu()?.close();
-  }
-
   deleteFiles(files: AppFile[]) {
-    this.fileService.deleteFilesWithFeedback(files);
+    this.operationRequested.emit({ type: 'delete', files });
   }
 
   initFileMove(files: AppFile[]) {
-    this.fileService.markFilesToMoveWithFeedback(files);
+    this.operationRequested.emit({ type: 'move', files });
   }
 
   initFileCopy(files: AppFile[]) {
-    this.fileService.markFilesToCopyWithFeedback(files);
+    this.operationRequested.emit({ type: 'copy', files });
   }
 
   // Drag and drop logic for moving and uploading files
@@ -424,16 +437,32 @@ export class UserFilesTableComponent {
   });
 
   readonly dragTarget = this.dragFacade.dragTarget;
-  readonly isInternalHover = this.dragFacade.isInternalHover;
-  readonly canWriteToDragTarget = this.dragFacade.hasMinWriteAccess;
   readonly dragPayloadNb = this.dragFacade.filesNb;
   readonly isHoverTargetATable = this.dragFacade.isHoverTargetATable;
+  readonly touchDragDisabled = this.selection.touchDragDisabled;
+  readonly touchMultiSelectionActive =
+    this.selection.isTouchMultiSelectionActive;
 
   canBeTargetDirectory(file: AppFile) {
     return file.isDirectory && !this.isSelected(file.id);
   }
 
   onRowDragStart(event: DragEvent, file: AppFile) {
+    if (this.selection.isTouchRangeSelectionActive()) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+
+    if (
+      !this.isSelected(file.id) &&
+      !this.selection.isNativeDragOriginInsideContent()
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+
     if (!this.isSelected(file.id)) {
       this.selection.selectedIds.set(new Set([file.id]));
       this.changeDetectorRef.detectChanges();
@@ -456,6 +485,7 @@ export class UserFilesTableComponent {
   }
 
   onRowDragEnd(event: DragEvent) {
+    this.selection.clearNativeDragOrigin();
     this.dragFacade.rowDragEnd(event);
   }
 
@@ -481,26 +511,14 @@ export class UserFilesTableComponent {
 
   // File upload controls
   stopFilesUpload(files: AppFile[]) {
-    const uploadingFiles = files.filter(
-      (file) => file.progressStatus === ProgressStatus.Started,
-    );
-    uploadingFiles.forEach((file) => this.uploadService.pause(file.id));
+    this.operationRequested.emit({ type: 'pause-upload', files });
   }
 
   continueFilesUpload(files: AppFile[]) {
-    const stoppedFiles = files.filter(
-      (file) => file.progressStatus === ProgressStatus.Stopped,
-    );
-    stoppedFiles.forEach((file) =>
-      this.uploadService.resume(file, this.currentDirectoryId()),
-    );
+    this.operationRequested.emit({ type: 'resume-upload', files });
   }
 
   async cancelFilesUpload(files: AppFile[]) {
-    const incompleteFiles = files.filter(
-      (file) => file.fileStatus === FileStatus.Incomplete,
-    );
-    if (await this.fileService.deleteFilesWithFeedback(incompleteFiles))
-      incompleteFiles.forEach((file) => this.uploadService.cancel(file.id));
+    this.operationRequested.emit({ type: 'cancel-upload', files });
   }
 }
