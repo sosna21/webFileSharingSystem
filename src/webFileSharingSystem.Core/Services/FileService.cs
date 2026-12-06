@@ -213,14 +213,22 @@ namespace webFileSharingSystem.Core.Services
             if (!directoryOwnerUseSpaceUpdateResult.Succeeded)
                 return Result.Failure(OperationResult.BadRequest, directoryOwnerUseSpaceUpdateResult.Errors);
 
-            var guidsToRemove = filesToRemove.Where(x => !x.IsDirectory).Select(x => x.FileGuid!.Value);
+            var guidsToRemove = filesToRemove
+                .Where(x => !x.IsDirectory)
+                .Select(x => x.FileGuid!.Value)
+                .Distinct()
+                .ToArray();
+            var fileIdsToRemove = filesToRemove.Select(x => x.Id).ToArray();
 
-            var fileGuidsToRemove = await _unitOfWork.Repository<File>()
-                .FindAsync(new CountFilesByFileGuidsSpecs(guidsToRemove), cancellationToken);
+            var remainingFileGuids = await _unitOfWork.Repository<File>()
+                .FindAsync(new CountFilesByFileGuidsSpecs(guidsToRemove, fileIdsToRemove), cancellationToken);
+            var guidsWithRemainingReferences = remainingFileGuids
+                .Select(fileGuidCount => fileGuidCount.FileGuid)
+                .ToHashSet();
 
-            foreach (var guidFilesCount in fileGuidsToRemove.Where(g => g.Count <= 1))
+            foreach (var fileGuid in guidsToRemove.Where(guid => !guidsWithRemainingReferences.Contains(guid)))
             {
-                await _filePersistenceService.DeleteExistingFile(userId, guidFilesCount.FileGuid);
+                await _filePersistenceService.DeleteExistingFile(userId, fileGuid);
             }
 
             return await _unitOfWork.Complete(cancellationToken) > 0
