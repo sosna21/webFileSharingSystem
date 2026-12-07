@@ -22,7 +22,10 @@ namespace webFileSharingSystem.IntegrationTests.Helpers
                 .UntilCommandIsCompleted("/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P Strong_password123! -C -Q \"SELECT 1\""))
             .Build();
 
-        public string ConnectionString => Container.GetConnectionString();
+        public string ConnectionString => new SqlConnectionStringBuilder(Container.GetConnectionString())
+        {
+            InitialCatalog = "WebFileSharingSystemIntegrationTests"
+        }.ConnectionString;
 
         public async ValueTask InitializeAsync()
         {

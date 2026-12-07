@@ -32,6 +32,7 @@ export class FileUploadDragDropService {
 
     await lastValueFrom(
       this.uploadService.uploadFiles(directories, files, destinationFolderId),
+      { defaultValue: undefined },
     );
   }
 
@@ -64,8 +65,8 @@ export class FileUploadDragDropService {
       fls: { file: File; path: string }[],
     ) {
       if (entry.isFile) {
-        const file: File = await new Promise((resolve) =>
-          (entry as FileSystemFileEntry).file(resolve),
+        const file: File = await new Promise((resolve, reject) =>
+          (entry as FileSystemFileEntry).file(resolve, reject),
         );
         fls.push({ file, path: path + file.name });
       } else if (entry.isDirectory) {
@@ -73,13 +74,16 @@ export class FileUploadDragDropService {
         dirs.push({ path: dirPath });
 
         const reader = (entry as FileSystemDirectoryEntry).createReader();
-        const entries: FileSystemEntry[] = await new Promise((resolve) =>
-          reader.readEntries(resolve),
-        );
+        let batch: FileSystemEntry[];
+        do {
+          batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
+            reader.readEntries(resolve, reject),
+          );
 
-        for (const ent of entries) {
-          await traverse(ent, dirPath, dirs, fls);
-        }
+          for (const ent of batch) {
+            await traverse(ent, dirPath, dirs, fls);
+          }
+        } while (batch.length > 0);
       }
     }
   }

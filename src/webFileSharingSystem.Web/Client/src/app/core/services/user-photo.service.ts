@@ -4,6 +4,11 @@ import { catchError, map } from 'rxjs/operators';
 import { UserApiService } from './api/user-api.service';
 import { shareReplay } from 'rxjs/operators';
 
+interface InFlightPhotoRequest {
+  identity: object;
+  observable: Observable<string | null>;
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -13,7 +18,7 @@ export class UserPhotoService {
   private readonly missingPhotoUrls = new Set<string>();
   private readonly inFlightRequests = new Map<
     string,
-    Observable<string | null>
+    InFlightPhotoRequest
   >();
 
   getPhotoUrl(photoUrl: string | null | undefined): string | null {
@@ -42,14 +47,15 @@ export class UserPhotoService {
 
     const existingRequest = this.inFlightRequests.get(photoUrl);
     if (existingRequest) {
-      return existingRequest;
+      return existingRequest.observable;
     }
 
-    const request = this.loadPhoto(photoUrl).pipe(
+    const identity = {};
+    const request = this.loadPhoto(photoUrl, identity).pipe(
       shareReplay({ bufferSize: 1, refCount: false }),
     );
 
-    this.inFlightRequests.set(photoUrl, request);
+    this.inFlightRequests.set(photoUrl, { identity, observable: request });
     return request;
   }
 
@@ -85,13 +91,24 @@ export class UserPhotoService {
     });
   }
 
-  private loadPhoto(photoUrl: string): Observable<string | null> {
+  private loadPhoto(
+    photoUrl: string,
+    requestIdentity: object,
+  ): Observable<string | null> {
+    const isCurrentRequest = () =>
+      this.inFlightRequests.get(photoUrl)?.identity === requestIdentity;
+
     return this.userApiService.getUserPhoto(photoUrl).pipe(
       map((blob) => {
+        const nextUrl = URL.createObjectURL(blob);
+        if (!isCurrentRequest()) {
+          URL.revokeObjectURL(nextUrl);
+          return null;
+        }
+
         this.inFlightRequests.delete(photoUrl);
         this.missingPhotoUrls.delete(photoUrl);
 
-        const nextUrl = URL.createObjectURL(blob);
         const previousUrl = this.photoUrls().get(photoUrl);
         if (previousUrl) {
           URL.revokeObjectURL(previousUrl);
@@ -106,8 +123,11 @@ export class UserPhotoService {
         return nextUrl;
       }),
       catchError(() => {
-        this.inFlightRequests.delete(photoUrl);
-        this.missingPhotoUrls.add(photoUrl);
+        if (isCurrentRequest()) {
+          this.inFlightRequests.delete(photoUrl);
+          this.missingPhotoUrls.add(photoUrl);
+        }
+
         return of(null);
       }),
     );
